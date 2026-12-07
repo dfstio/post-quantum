@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/pq-backends", "crates/pqse"]
+default-members = ["crates/pq-backends", "crates/pqse"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+pq-backends = { path = "crates/pq-backends" }
+
+# ML-DSA implementations (verifiers / deterministic signers)
+ml-dsa = "=0.1.2"                # RustCrypto; versions before 0.1.0-rc.5 have published verify bugs
+ml-dsa-lean = "=0.3.0"           # Rust proved in Lean 4 (Charon/Aeneas): no panics, matches FIPS 204
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
+fips204 = { version = "=0.5.0", default-features = false, features = ["default-rng", "ml-dsa-87"] }
+aws-lc-rs = "=1.19.0"
+
+# Support
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+rand = { version = "0.10.4", default-features = false, features = ["std"] }
+rand_chacha = { version = "0.10.0", default-features = false, features = ["std"] }
+sha2 = "0.11.3"
+shake = "0.1.0"                  # SHAKE128 for the C2SP accumulated test
+hex = "0.4.3"
+base64 = "0.23.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "1.1.11"
+anyhow = "1.0"
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
+comfy-table = "8.0.1"
+assert_cmd = "2.2.2"
+tempfile = "3.27.0"
+
+# The crypto crates are generic over parameter sets, so their code is instantiated (and
+# compiled) inside `pq-backends`; `"*"` does not cover workspace members, hence the second
+# entry. Without it, debug-build tests over thousands of signatures crawl.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.pq-backends]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,6 @@
+# CryptoKit's ML-DSA and the Secure Enclave key types exist from macOS 26. The Swift bridge is
+# compiled for that deployment target, and the Rust side must link with the same one (rustc
+# defaults to 11.0). crates/pqse/build.rs enforces at least 26.0 for its own targets even when
+# this file is not read (for example `cargo install --git`).
+[env]
+MACOSX_DEPLOYMENT_TARGET = "26.0"
