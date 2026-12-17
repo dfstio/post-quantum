@@ -25,6 +25,8 @@ import Security
 private let pkLen = 2592
 private let sigLen = 4627
 private let seedLen = 32
+private let p384PkLen = 97  // uncompressed point: 0x04, X, Y
+private let p384SkLen = 48
 private let defaultReason = "use a post-quantum signing key"
 
 private enum Status {
@@ -34,6 +36,7 @@ private enum Status {
     static let bufferTooSmall: Int32 = 3
     static let timeout: Int32 = 4
     static let unavailable: Int32 = 5
+    static let otherKey: Int32 = 6  // a key blob gave a key with another public key than stated
 }
 
 private enum Domain {
@@ -206,9 +209,31 @@ private func write(_ d: Data, to p: UnsafeMutablePointer<UInt8>, expected: Int, 
     throws
 {
     guard d.count == expected else {
-        throw BridgeError.failure("\(what): CryptoKit returned \(d.count) bytes, expected \(expected)")
+        throw BridgeError.failure("\(what): got \(d.count) bytes, expected \(expected)")
     }
     d.copyBytes(to: p, count: expected)
+}
+
+/// Writes output whose length varies: at most `cap` bytes, with the length in `len` (set also
+/// when the buffer is too small).
+private func write(
+    _ d: Data, to p: UnsafeMutablePointer<UInt8>, cap: Int, len: UnsafeMutablePointer<Int>,
+    _ what: String
+) throws {
+    len.pointee = d.count
+    guard d.count <= cap else {
+        throw BridgeError(
+            status: Status.bufferTooSmall,
+            message: "\(what) is \(d.count) bytes, buffer holds \(cap)")
+    }
+    d.copyBytes(to: p, count: d.count)
+}
+
+/// A non-empty key blob.
+private func keyBlob(_ p: UnsafePointer<UInt8>?, _ n: Int) throws -> Data {
+    let blob = try bytes(p, n, "key blob")
+    guard !blob.isEmpty else { throw BridgeError.invalid("key blob is empty") }
+    return blob
 }
 
 private func laContext(_ h: UnsafeMutableRawPointer?) throws -> LAContext {
@@ -288,9 +313,16 @@ private final class Reply: @unchecked Sendable {
 
 // MARK: - LAContext handles
 
+/// The text of a dialog. An empty one is replaced: LocalAuthentication requires a non-empty
+/// `localizedReason`.
+private func reasonText(_ p: UnsafePointer<UInt8>?, _ n: Int) -> String {
+    guard let p, n > 0 else { return defaultReason }
+    let text = String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self)
+    return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultReason : text
+}
+
 /// Creates an LAContext and returns it with one retain. `reason` is the text of the Touch ID
-/// dialog ("<app> is trying to <reason>"); an empty reason is replaced, because
-/// LocalAuthentication requires a non-empty `localizedReason`.
+/// dialog ("<app> is trying to <reason>").
 @c public func pqse_lacontext_new(
     _ interactionNotAllowed: Bool, _ reason: UnsafePointer<UInt8>?, _ reasonLen: Int,
     _ showPasswordFallback: Bool, _ reuseUnlockSecs: Double
@@ -298,12 +330,7 @@ private final class Reply: @unchecked Sendable {
     autoreleasepool {
         let ctx = LAContext()
         ctx.interactionNotAllowed = interactionNotAllowed
-        var text = ""
-        if let reason, reasonLen > 0 {
-            text = String(decoding: UnsafeBufferPointer(start: reason, count: reasonLen), as: UTF8.self)
-        }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = defaultReason }
-        ctx.localizedReason = text
+        ctx.localizedReason = reasonText(reason, reasonLen)
         if !showPasswordFallback { ctx.localizedFallbackTitle = "" }
         let reuse = reuseUnlockSecs.isFinite ? reuseUnlockSecs : 0
         ctx.touchIDAuthenticationAllowableReuseDuration = min(
@@ -319,9 +346,19 @@ private final class Reply: @unchecked Sendable {
     Unmanaged<LAContext>.fromOpaque(h).takeUnretainedValue().interactionNotAllowed = value
 }
 
+/// Replaces the text of the context's next dialog (see `pqse_lacontext_new`).
+@c public func pqse_lacontext_set_reason(
+    _ h: UnsafeMutableRawPointer?, _ reason: UnsafePointer<UInt8>?, _ reasonLen: Int
+) {
+    guard let h else { return }
+    Unmanaged<LAContext>.fromOpaque(h).takeUnretainedValue().localizedReason =
+        reasonText(reason, reasonLen)
+}
+
 /// Cancels any evaluation in progress: its call fails (LA -9). Safe to call from another thread
 /// (the Rust watchdog does). It does not end an authentication already granted: measured on
-/// macOS 27.2.1, an authenticated context still signs, without a dialog, after `invalidate()`.
+/// macOS 27.2.1 with an ML-DSA-87 key, an authenticated context still signs, without a dialog,
+/// after `invalidate()`.
 @c public func pqse_lacontext_invalidate(_ h: UnsafeMutableRawPointer?) {
     guard let h else { return }
     Unmanaged<LAContext>.fromOpaque(h).takeUnretainedValue().invalidate()
@@ -392,17 +429,8 @@ private final class Reply: @unchecked Sendable {
             }
             let ac = try accessControl(flags: flags, protection: protection)
             let key = try SecureEnclave.MLDSA87.PrivateKey(accessControl: ac)
-            let blob = key.dataRepresentation
-            blobLen.pointee = blob.count
-            guard blob.count <= blobCap else {
-                return fail(
-                    err,
-                    BridgeError(
-                        status: Status.bufferTooSmall,
-                        message: "key blob is \(blob.count) bytes, buffer holds \(blobCap)"))
-            }
             try write(key.publicKey.rawRepresentation, to: pkOut, expected: pkLen, "public key")
-            blob.copyBytes(to: blobOut, count: blob.count)
+            try write(key.dataRepresentation, to: blobOut, cap: blobCap, len: blobLen, "key blob")
             return succeed(err)
         } catch {
             return fail(err, error)
@@ -418,8 +446,7 @@ private final class Reply: @unchecked Sendable {
     autoreleasepool {
         do {
             let pkOut = try nonNull(pkOut, "public key")
-            let blobData = try bytes(blob, blobLen, "key blob")
-            guard !blobData.isEmpty else { throw BridgeError.invalid("key blob is empty") }
+            let blobData = try keyBlob(blob, blobLen)
             let ctx = LAContext()
             ctx.interactionNotAllowed = true
             ctx.localizedReason = defaultReason
@@ -448,8 +475,7 @@ private final class Reply: @unchecked Sendable {
         do {
             let sigOut = try nonNull(sigOut, "signature")
             let ctx = try laContext(la)
-            let blobData = try bytes(blob, blobLen, "key blob")
-            guard !blobData.isEmpty else { throw BridgeError.invalid("key blob is empty") }
+            let blobData = try keyBlob(blob, blobLen)
             let message = try bytes(msg, msgLen, "message")
             let context = try bytes(ctxBytes, ctxLen, "context")
             if !useContextAPI && !context.isEmpty {
@@ -462,6 +488,150 @@ private final class Reply: @unchecked Sendable {
                 ? try key.signature(for: message, context: context)
                 : try key.signature(for: message)
             try write(sig, to: sigOut, expected: sigLen, "signature")
+            return succeed(err)
+        } catch {
+            return fail(err, error)
+        }
+    }
+}
+
+// MARK: - Secure Enclave P-384: the classical half of a composite key
+//
+// Of the elliptic curves, CryptoKit offers only P-256 in the Secure Enclave. `sc_auth
+// create-ctk-identity -k p-384-ne` makes P-384 keys there, with the calls used here:
+// SecKeyCreateRandomKey, and for each signature SecKeyCreateWithData with the key blob, then
+// SecKeyCreateSignature.
+
+/// The attribute that holds the blob of a Secure Enclave key. Security exports it as
+/// `kSecAttrTokenOID`, which is in no public header. The value is written out instead of linked:
+/// if a later macOS dropped the symbol, pqse would not start at all, not even for ML-DSA-87 keys.
+private var tokenOID: CFString { "toid" as CFString }
+
+private func secError(_ e: Unmanaged<CFError>?, _ call: String) -> Error {
+    if let e { return e.takeRetainedValue() as Error }
+    return BridgeError.failure("\(call) failed without an error")
+}
+
+private func p384PublicKey(_ key: SecKey) throws -> Data {
+    guard let pub = SecKeyCopyPublicKey(key) else {
+        throw BridgeError.failure("SecKeyCopyPublicKey returned nil")
+    }
+    var error: Unmanaged<CFError>?
+    guard let point = SecKeyCopyExternalRepresentation(pub, &error) else {
+        throw secError(error, "SecKeyCopyExternalRepresentation")
+    }
+    return point as Data
+}
+
+/// Loads a key blob, which must give the key with public key `expected` (status 6 otherwise). The
+/// check is not optional: if macOS ignored `tokenOID`, SecKeyCreateWithData would make a new key
+/// and report no error.
+private func loadP384(_ blob: Data, publicKey expected: Data, _ context: LAContext) throws -> SecKey
+{
+    let attributes: [CFString: Any] = [
+        kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
+        tokenOID: blob,
+        kSecUseAuthenticationContext: context,
+    ]
+    var error: Unmanaged<CFError>?
+    guard let key = SecKeyCreateWithData(Data() as CFData, attributes as CFDictionary, &error)
+    else { throw secError(error, "SecKeyCreateWithData") }
+    guard try p384PublicKey(key) == expected else {
+        throw BridgeError(
+            status: Status.otherKey, message: "macOS loaded a key with another public key")
+    }
+    return key
+}
+
+/// Creates a P-384 key inside the Secure Enclave. Writes its key blob (only usable on this
+/// Mac's Secure Enclave) and its public key, the 97-byte uncompressed point. The key is not
+/// stored in the keychain.
+@c public func pqse_se_p384_generate(
+    _ flags: UInt64, _ protection: Int32,
+    _ blobOut: UnsafeMutablePointer<UInt8>?, _ blobCap: Int, _ blobLen: UnsafeMutablePointer<Int>?,
+    _ pkOut: UnsafeMutablePointer<UInt8>?, _ err: UnsafeMutableRawPointer?
+) -> Int32 {
+    autoreleasepool {
+        do {
+            let blobOut = try nonNull(blobOut, "blob")
+            let blobLen = try nonNull(blobLen, "blob length")
+            let pkOut = try nonNull(pkOut, "public key")
+            guard SecureEnclave.isAvailable else {
+                throw BridgeError.unavailable("SecureEnclave.isAvailable is false")
+            }
+            let privateKey: [CFString: Any] = [
+                kSecAttrIsPermanent: false,
+                kSecAttrAccessControl: try accessControl(flags: flags, protection: protection),
+            ]
+            let attributes: [CFString: Any] = [
+                kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+                kSecAttrKeySizeInBits: 384,
+                kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
+                kSecPrivateKeyAttrs: privateKey,
+            ]
+            var error: Unmanaged<CFError>?
+            guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+                throw secError(error, "SecKeyCreateRandomKey")
+            }
+            guard let blob = (SecKeyCopyAttributes(key) as? [CFString: Any])?[tokenOID] as? Data
+            else { throw BridgeError.failure("the new key has no key blob") }
+            try write(p384PublicKey(key), to: pkOut, expected: p384PkLen, "public key")
+            try write(blob, to: blobOut, cap: blobCap, len: blobLen, "key blob")
+            return succeed(err)
+        } catch {
+            return fail(err, error)
+        }
+    }
+}
+
+/// Loads a key blob with a non-interactive context and checks that it gives the key with public
+/// key `pk` (status 6 if not). Never prompts.
+@c public func pqse_se_p384_load(
+    _ blob: UnsafePointer<UInt8>?, _ blobLen: Int,
+    _ pk: UnsafePointer<UInt8>?, _ pkLength: Int, _ err: UnsafeMutableRawPointer?
+) -> Int32 {
+    autoreleasepool {
+        do {
+            let blobData = try keyBlob(blob, blobLen)
+            let expected = try exactly(pk, pkLength, p384PkLen, "public key")
+            let ctx = LAContext()
+            ctx.interactionNotAllowed = true
+            ctx.localizedReason = defaultReason
+            defer { ctx.invalidate() }
+            _ = try loadP384(blobData, publicKey: expected, ctx)
+            return succeed(err)
+        } catch {
+            return fail(err, error)
+        }
+    }
+}
+
+/// Signs with a Secure Enclave key: ECDSA over SHA-384 of `msg`, DER. `sigLength` always gets the
+/// length; status 3 means `sigCap` was too small. Status 6, and no signature, if the blob does not
+/// give the key with public key `pk`. `la` as in `pqse_se_mldsa87_sign`.
+@c public func pqse_se_p384_sign(
+    _ blob: UnsafePointer<UInt8>?, _ blobLen: Int,
+    _ pk: UnsafePointer<UInt8>?, _ pkLength: Int,
+    _ msg: UnsafePointer<UInt8>?, _ msgLen: Int,
+    _ la: UnsafeMutableRawPointer?,
+    _ sigOut: UnsafeMutablePointer<UInt8>?, _ sigCap: Int, _ sigLength: UnsafeMutablePointer<Int>?,
+    _ err: UnsafeMutableRawPointer?
+) -> Int32 {
+    autoreleasepool {
+        do {
+            let sigOut = try nonNull(sigOut, "signature")
+            let sigLength = try nonNull(sigLength, "signature length")
+            let ctx = try laContext(la)
+            let blobData = try keyBlob(blob, blobLen)
+            let expected = try exactly(pk, pkLength, p384PkLen, "public key")
+            let message = try bytes(msg, msgLen, "message")
+            let key = try loadP384(blobData, publicKey: expected, ctx)
+            var error: Unmanaged<CFError>?
+            guard
+                let sig = SecKeyCreateSignature(
+                    key, .ecdsaSignatureMessageX962SHA384, message as CFData, &error)
+            else { throw secError(error, "SecKeyCreateSignature") }
+            try write(sig as Data, to: sigOut, cap: sigCap, len: sigLength, "signature")
             return succeed(err)
         } catch {
             return fail(err, error)
@@ -544,6 +714,77 @@ private final class Reply: @unchecked Sendable {
                 useContextAPI
                 ? key.isValidSignature(sigData, for: message, context: context)
                 : key.isValidSignature(sigData, for: message)
+            return succeed(err)
+        } catch {
+            return fail(err, error)
+        }
+    }
+}
+
+// MARK: - CryptoKit software P-384 (corecrypto), used as a reference implementation
+
+/// Public key (uncompressed point) of a P-384 private key given as its big-endian scalar.
+@c public func pqse_ck_p384_public_key(
+    _ sk: UnsafePointer<UInt8>?, _ skLength: Int,
+    _ pkOut: UnsafeMutablePointer<UInt8>?, _ err: UnsafeMutableRawPointer?
+) -> Int32 {
+    autoreleasepool {
+        do {
+            let pkOut = try nonNull(pkOut, "public key")
+            let key = try P384.Signing.PrivateKey(
+                rawRepresentation: exactly(sk, skLength, p384SkLen, "private key"))
+            try write(key.publicKey.x963Representation, to: pkOut, expected: p384PkLen, "public key")
+            return succeed(err)
+        } catch {
+            return fail(err, error)
+        }
+    }
+}
+
+/// ECDSA over SHA-384 of `msg`, DER. Randomized.
+@c public func pqse_ck_p384_sign(
+    _ sk: UnsafePointer<UInt8>?, _ skLength: Int,
+    _ msg: UnsafePointer<UInt8>?, _ msgLen: Int,
+    _ sigOut: UnsafeMutablePointer<UInt8>?, _ sigCap: Int, _ sigLength: UnsafeMutablePointer<Int>?,
+    _ err: UnsafeMutableRawPointer?
+) -> Int32 {
+    autoreleasepool {
+        do {
+            let sigOut = try nonNull(sigOut, "signature")
+            let sigLength = try nonNull(sigLength, "signature length")
+            let key = try P384.Signing.PrivateKey(
+                rawRepresentation: exactly(sk, skLength, p384SkLen, "private key"))
+            let sig = try key.signature(for: bytes(msg, msgLen, "message"))
+            try write(sig.derRepresentation, to: sigOut, cap: sigCap, len: sigLength, "signature")
+            return succeed(err)
+        } catch {
+            return fail(err, error)
+        }
+    }
+}
+
+/// Verifies a DER signature over SHA-384 of `msg` with `P384.Signing.PublicKey`. A key that is no
+/// point on the curve and a signature that is not DER are errors (status 2), not verdicts.
+@c public func pqse_ck_p384_verify(
+    _ pk: UnsafePointer<UInt8>?, _ pkLength: Int,
+    _ msg: UnsafePointer<UInt8>?, _ msgLen: Int,
+    _ sig: UnsafePointer<UInt8>?, _ sigLength: Int,
+    _ validOut: UnsafeMutablePointer<Bool>?, _ err: UnsafeMutableRawPointer?
+) -> Int32 {
+    autoreleasepool {
+        do {
+            let validOut = try nonNull(validOut, "verdict")
+            validOut.pointee = false
+            let point = try exactly(pk, pkLength, p384PkLen, "public key")
+            let der = try bytes(sig, sigLength, "signature")
+            let message = try bytes(msg, msgLen, "message")
+            guard let key = try? P384.Signing.PublicKey(x963Representation: point) else {
+                throw BridgeError.invalid("P-384 public key is not a point on the curve")
+            }
+            guard let signature = try? P384.Signing.ECDSASignature(derRepresentation: der) else {
+                throw BridgeError.invalid("signature is not DER of two 48-byte integers")
+            }
+            validOut.pointee = key.isValidSignature(signature, for: message)
             return succeed(err)
         } catch {
             return fail(err, error)

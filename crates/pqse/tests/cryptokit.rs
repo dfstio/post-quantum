@@ -2,14 +2,17 @@
 //! same public key from the same seed, every signature verified by everyone, the Wycheproof
 //! vectors, both API overloads, and contexts longer than FIPS 204 allows.
 //!
+//! Its P-384, with which it checks the second half of composite keys, gets the Wycheproof vectors
+//! too, together with the OpenSSL command line. tests/composite.rs has the rest for P-384.
+//!
 //! `PQ_SIGS` sets the matrix size (default 50 debug / 300 release), `PQ_SEED` replays a run.
 
 #![cfg(target_os = "macos")]
 
-use pq_backends::mldsa87::{SeedSigner, Verifier, seed_signers, verifiers};
+use pq_backends::mldsa87::{SeedSigner, Verdict, Verifier, seed_signers, verifiers};
 use pq_backends::testkit::{self, Failures, matrix, refs, wycheproof};
-use pq_backends::{PK_LEN, SIG_LEN};
-use pqse::adapters::CryptoKit;
+use pq_backends::{PK_LEN, SIG_LEN, p384};
+use pqse::adapters::{CryptoKit, all_p384_verifiers};
 use pqse::apple::{ErrorKind, cryptokit};
 
 /// (verifier, tcId) pairs allowed to reject a valid vector, with the reason (none needed so far).
@@ -57,6 +60,48 @@ fn wycheproof_verify_vectors_with_cryptokit() {
     report.failures.assert_none("Wycheproof verify with CryptoKit");
     let ck = &report.per_verifier["cryptokit"];
     assert_eq!(ck.unsupported, 0, "CryptoKit takes every context");
+}
+
+/// 504 vectors, one process each for OpenSSL.
+#[test]
+fn wycheproof_p384_vectors_with_cryptokit_and_openssl() {
+    let vs = all_p384_verifiers(true);
+    if vs.len() < 4 {
+        eprintln!("SKIPPED the OpenSSL part: no OpenSSL 3.5 or later (brew install openssl@3, or set PQSE_OPENSSL)");
+    }
+    let report = wycheproof::run_verify_p384(&refs(&vs), &[]);
+    eprint!("{}", report.summary());
+    report.failures.assert_none("Wycheproof ECDSA P-384 with CryptoKit and OpenSSL");
+    for (id, t) in &report.per_verifier {
+        assert_eq!((t.accepted_valid, t.rejected_invalid), (194, 310), "{id}");
+    }
+}
+
+/// 0 and everything from the group order up is no P-384 private key.
+#[test]
+fn cryptokit_refuses_p384_private_keys_out_of_range() {
+    for sk in [[0; p384::SK_LEN], [0xff; p384::SK_LEN]] {
+        assert!(p384::Signer::sign(&CryptoKit, &sk, b"message").is_err());
+        assert!(p384::Signer::public_key(&CryptoKit, &sk).is_err());
+    }
+}
+
+/// `pqse verify` shows the reason of a rejection: CryptoKit's says what is wrong with the input.
+#[test]
+fn cryptokit_says_why_it_rejects_a_p384_input() {
+    let sk = [0x42; p384::SK_LEN];
+    let pk = p384::Signer::public_key(&CryptoKit, &sk).expect("public key");
+    let sig = p384::Signer::sign(&CryptoKit, &sk, b"message").expect("sign");
+    let mut off_the_curve = pk;
+    off_the_curve[96] ^= 1;
+    for (pk, msg, sig, why) in [
+        (&pk, &b"message"[..], &sig[..sig.len() - 1], "signature is not DER of two 48-byte integers"),
+        (&pk, b"message", &[], "signature is not DER of two 48-byte integers"),
+        (&off_the_curve, b"message", &sig, "P-384 public key is not a point on the curve"),
+        (&pk, b"another message", &sig, "signature does not verify"),
+    ] {
+        assert_eq!(p384::Verifier::verify(&CryptoKit, pk, msg, sig), Verdict::Reject(why.to_owned()));
+    }
 }
 
 #[test]

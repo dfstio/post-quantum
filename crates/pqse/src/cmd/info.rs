@@ -2,20 +2,23 @@
 
 use std::collections::BTreeSet;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Result;
 use comfy_table::Cell;
 
+use pq_backends::common::Info;
 use pq_backends::mldsa87::CtxSupport;
-use pqse::adapters::all_verifiers;
-use pqse::apple::{self, Protection};
+use pqse::adapters::Verifiers;
+use pqse::apple::{self, Protection, SeError};
+use pqse::key::composite_usable;
 
 use super::{EXIT_ERROR, EXIT_OK, Global, print_se_error_detail};
 use crate::report::{format_duration, new_table};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Skip the functional Secure Enclave probe (it creates, uses and drops a throwaway key)
+    /// Skip the functional Secure Enclave probes (they create, use and drop throwaway keys)
     #[arg(long)]
     no_probe: bool,
 }
@@ -39,26 +42,30 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
     println!("\nSecure Enclave");
     println!("  isAvailable     {}", apple::se_available());
     if a.no_probe {
-        println!("  ML-DSA-87 probe skipped (--no-probe)");
+        println!("  probes          skipped (--no-probe)");
     } else {
-        match apple::se_usable(Protection::WhenUnlocked) {
-            Ok(d) => println!(
-                "  ML-DSA-87 probe OK: throwaway key created, signed without a dialog and verified in {}",
-                format_duration(d)
-            ),
-            Err(e) => {
-                println!("  ML-DSA-87 probe FAILED: {e}");
-                print_se_error_detail(&e);
-                code = EXIT_ERROR;
+        type Probe = fn(Protection) -> Result<Duration, SeError>;
+        let probes: [(&str, Probe); 2] = [("ML-DSA-87", apple::se_usable), ("composite", composite_usable)];
+        for (name, probe) in probes {
+            match probe(Protection::WhenUnlocked) {
+                Ok(d) => println!(
+                    "  {name} probe OK: throwaway key created, signed without a dialog and verified in {}",
+                    format_duration(d)
+                ),
+                Err(e) => {
+                    println!("  {name} probe FAILED: {e}");
+                    print_se_error_detail(&e);
+                    code = EXIT_ERROR;
+                }
             }
         }
     }
     println!("  biometry        {}", apple::biometry().describe());
 
     println!("\nVerifiers (assurance as claimed upstream, not checked by pqse)");
-    let verifiers = all_verifiers(true);
+    let verifiers = Verifiers::all(true);
     let mut t = new_table(&["id", "implementation", "language", "lineage", "context", "assurance"]);
-    for v in &verifiers {
+    for v in &verifiers.mldsa {
         let i = v.info();
         let ctx = match v.ctx_support() {
             CtxSupport::Full => "0-255 bytes",
@@ -74,14 +81,17 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
         ]);
     }
     println!("{t}");
-    // ml-dsa-lean was written from RustCrypto's structure: one lineage, not two.
-    let lineages: BTreeSet<&str> = verifiers
-        .iter()
-        .map(|v| v.info().lineage)
-        .map(|l| if l.starts_with("RustCrypto") { "RustCrypto" } else { l })
-        .collect();
-    println!("{} implementations from {} lineages.", verifiers.len(), lineages.len());
-    if !verifiers.iter().any(|v| v.info().id == "openssl") {
+    println!("{}", count(verifiers.mldsa.iter().map(|v| v.info())));
+
+    println!("\nVerifiers of the P-384 half of composite keys");
+    let mut t = new_table(&["id", "implementation", "language", "lineage", "assurance"]);
+    for v in &verifiers.p384 {
+        let i = v.info();
+        t.add_row([i.id, i.version, i.language, i.lineage, i.assurance]);
+    }
+    println!("{t}");
+    println!("{}", count(verifiers.p384.iter().map(|v| v.info())));
+    if !verifiers.mldsa.iter().any(|v| v.info().id == "openssl") {
         println!("OpenSSL CLI: not found (needs OpenSSL 3.5 or later: `brew install openssl@3`, or set PQSE_OPENSSL).");
     }
 
@@ -89,6 +99,17 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
     let n = ks.list()?.len();
     println!("\nKeystore: {} ({n} key{})", ks.dir().display(), if n == 1 { "" } else { "s" });
     Ok(code)
+}
+
+/// "N implementations from M lineages." Two that go back to the same code are one lineage:
+/// ml-dsa-lean was written from RustCrypto's structure, and AWS-LC is a fork of OpenSSL.
+fn count<'a>(infos: impl Iterator<Item = &'a Info>) -> String {
+    let lineages: Vec<&str> = infos
+        .map(|i| i.lineage)
+        .map(|l| ["RustCrypto", "OpenSSL"].into_iter().find(|root| l.starts_with(root)).unwrap_or(l))
+        .collect();
+    let distinct: BTreeSet<&str> = lineages.iter().copied().collect();
+    format!("{} implementations from {} lineages.", lineages.len(), distinct.len())
 }
 
 fn sys(cmd: &str, args: &[&str]) -> String {

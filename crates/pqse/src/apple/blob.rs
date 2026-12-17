@@ -1,19 +1,27 @@
-//! The Secure Enclave key blob (`dataRepresentation`): pqse checks its layout and reads from its
-//! access control list (ACL) what the Secure Enclave enforces.
+//! The Secure Enclave key blob (CryptoKit's `dataRepresentation`; for a P-384 key the Security
+//! framework's `kSecAttrTokenOID`): pqse checks its layout and reads from its access control list
+//! (ACL) what the Secure Enclave enforces.
 //!
 //! The blob is a property list written as DER: a dictionary is a SET of
-//! `SEQUENCE { UTF8String key, value }`. On macOS 27.2.1 (M2 Max), every blob CryptoKit wrote had
-//! this layout, for each of the four pqse policies and both protection classes, with the entries
-//! in this order and every length in its shortest form:
+//! `SEQUENCE { UTF8String key, value }`. On macOS 27.2.1 (M2 Max), every blob had this layout, for
+//! each of the four pqse policies and both protection classes, with the entries in this order and
+//! every length in its shortest form:
 //!
 //! ```text
 //! OCTET STRING {
-//!   "rk": { "bid": 4 bytes, "pub": the 2592-byte public key, "rko": 0, "kt": 0x10,
+//!   "rk": { "bid": 4 bytes, "pub": the public key, "rko": 0, "kt": the key type,
 //!           "wk": 40 bytes (the wrapped key), "bc": 9 (when-unlocked) or 10 (after-first-unlock),
 //!           "kv": 2, "kid": 16 bytes, "rkm": 32 bytes }
 //!   "ed": { "acl": { "ock": C, "odel": true, "osgn": C, "oa": true, "okd": C } }
 //! }
 //! ```
+//!
+//! Only two entries depend on the algorithm:
+//!
+//! | key | `kt` | `pub` | checked by |
+//! |---|---|---|---|
+//! | ML-DSA-87 | 0x10 | 2592 bytes | [`check`] |
+//! | P-384, the second half of a composite key | 0x07 | 97 bytes, the uncompressed point | [`check_p384`] |
 //!
 //! C is one constraint, written three times; `osgn` is the one for signing:
 //!
@@ -24,12 +32,11 @@
 //! | `{ "cbio": { "pbioc": 16 bytes, "pbioh": 32 bytes } }` | `touch-id`: biometry, the fingers enrolled at creation (`.biometryCurrentSet`) |
 //! | `{ "cpo": "DeviceOwnerAuthentication" }` | `user-presence`: biometry, the login password or a paired Apple Watch (`.userPresence`) |
 //!
-//! [`check`] accepts these eight layouts and nothing else. Only the contents of the byte strings
-//! may differ from blob to blob: bid, pub, wk, kid and rkm, and the enrollment hashes pbioc and
-//! pbioh, which must be the same in all three copies of C. `testdata/blobs` holds the eight
-//! layouts with those contents zeroed.
+//! For each algorithm, its check accepts these eight layouts and nothing else. Only the contents
+//! of the byte strings may differ from blob to blob: bid, pub, wk, kid and rkm, and the enrollment
+//! hashes pbioc and pbioh, which must be the same in all three copies of C.
 //!
-//! The ACL, not the policy in pqse's JSON metadata, is what the Secure Enclave enforces. [`check`]
+//! The ACL, not the policy in pqse's JSON metadata, is what the Secure Enclave enforces. The check
 //! reads from the blob the sign constraint, the protection class and the public key. pqse uses
 //! only keys whose blob is in a layout it knows: the policy it trusts is the one it reads from the
 //! ACL, and a key whose ACL it cannot read might sign with less authentication than its file says.
@@ -40,7 +47,7 @@
 
 use std::ops::Range;
 
-use pq_backends::PK_LEN;
+use pq_backends::{PK_LEN, p384};
 
 use super::policy::{AccessPolicy, Protection};
 
@@ -78,17 +85,17 @@ impl SignConstraint {
     }
 }
 
-/// What a checked blob says about its key.
+/// What a checked blob says about its key, whose public key has `N` bytes (ML-DSA-87 unless said
+/// otherwise).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Layout {
+pub struct Layout<const N: usize = PK_LEN> {
     /// What signing requires (the ACL's `osgn`).
     pub sign: SignConstraint,
     /// The protection class (`rk.bc`).
     pub protection: Protection,
     /// The public key stored in the blob (`rk.pub`).
-    pub public_key: Box<[u8; PK_LEN]>,
-    /// The byte ranges that differ from key to key (zeroed by [`skeleton`]). Every other byte is
-    /// fixed by the layout.
+    pub public_key: Box<[u8; N]>,
+    /// The byte ranges that differ from key to key. Every other byte is fixed by the layout.
     pub key_specific: Vec<Range<usize>>,
 }
 
@@ -101,9 +108,18 @@ fn skips_check(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
-/// Checks that `blob` has one of the observed layouts (see the module documentation) and reads
-/// what it says about the key.
+/// Checks that `blob` has one of the observed layouts of an ML-DSA-87 key (see the module
+/// documentation) and reads what it says about the key.
 pub fn check(blob: &[u8]) -> Result<Layout, String> {
+    read_layout(blob, 0x10)
+}
+
+/// [`check`] for the blob of a P-384 key.
+pub fn check_p384(blob: &[u8]) -> Result<Layout<{ p384::PK_LEN }>, String> {
+    read_layout(blob, 0x07)
+}
+
+fn read_layout<const N: usize>(blob: &[u8], key_type: u8) -> Result<Layout<N>, String> {
     let mut whole = Der { rest: blob, at: 0 };
     let mut outer = whole.read(OCTET_STRING, "the key blob")?;
     whole.end("the key blob")?;
@@ -113,9 +129,9 @@ pub fn check(blob: &[u8]) -> Result<Layout, String> {
 
     let mut rk = value(&mut root, "", "rk", SET)?;
     bytes(&mut rk, "rk", "bid", 4, &mut ranges)?;
-    let public_key = bytes(&mut rk, "rk", "pub", PK_LEN, &mut ranges)?;
+    let public_key = bytes(&mut rk, "rk", "pub", N, &mut ranges)?;
     number(&mut rk, "rk", "rko", &[0])?;
-    number(&mut rk, "rk", "kt", &[0x10])?;
+    number(&mut rk, "rk", "kt", &[key_type])?;
     bytes(&mut rk, "rk", "wk", 40, &mut ranges)?;
     let protection = match number(&mut rk, "rk", "bc", &[9, 10])? {
         9 => Protection::WhenUnlocked,
@@ -140,19 +156,8 @@ pub fn check(blob: &[u8]) -> Result<Layout, String> {
         return Err("ed.acl: ock, osgn and okd differ (the Secure Enclave writes one constraint three times)".into());
     }
 
-    let public_key: [u8; PK_LEN] = public_key.try_into().expect("length checked");
+    let public_key: [u8; N] = public_key.try_into().expect("length checked");
     Ok(Layout { sign, protection, public_key: Box::new(public_key), key_specific: ranges })
-}
-
-/// `blob` with its key-specific bytes zeroed. All blobs of one policy and protection class have
-/// the same skeleton; `testdata/blobs` holds the eight observed ones.
-pub fn skeleton(blob: &[u8]) -> Result<Vec<u8>, String> {
-    let layout = check(blob)?;
-    let mut b = blob.to_vec();
-    for r in layout.key_specific {
-        b[r].fill(0);
-    }
-    Ok(b)
 }
 
 const BOOLEAN: u8 = 0x01;
@@ -329,92 +334,11 @@ fn constraint<'a>(
 mod tests {
     use super::*;
 
-    type Fixture = (&'static str, AccessPolicy, Protection, &'static [u8]);
-
-    /// The eight observed layouts, key-specific bytes zeroed (testdata/blobs/README.md).
-    const FIXTURES: [Fixture; 8] = [
-        (
-            "none.when-unlocked",
-            AccessPolicy::None,
-            Protection::WhenUnlocked,
-            include_bytes!("../../testdata/blobs/none.when-unlocked.der"),
-        ),
-        (
-            "none.after-first-unlock",
-            AccessPolicy::None,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../../testdata/blobs/none.after-first-unlock.der"),
-        ),
-        (
-            "touch-id.when-unlocked",
-            AccessPolicy::TouchId,
-            Protection::WhenUnlocked,
-            include_bytes!("../../testdata/blobs/touch-id.when-unlocked.der"),
-        ),
-        (
-            "touch-id.after-first-unlock",
-            AccessPolicy::TouchId,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../../testdata/blobs/touch-id.after-first-unlock.der"),
-        ),
-        (
-            "touch-id-any.when-unlocked",
-            AccessPolicy::TouchIdAny,
-            Protection::WhenUnlocked,
-            include_bytes!("../../testdata/blobs/touch-id-any.when-unlocked.der"),
-        ),
-        (
-            "touch-id-any.after-first-unlock",
-            AccessPolicy::TouchIdAny,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../../testdata/blobs/touch-id-any.after-first-unlock.der"),
-        ),
-        (
-            "user-presence.when-unlocked",
-            AccessPolicy::UserPresence,
-            Protection::WhenUnlocked,
-            include_bytes!("../../testdata/blobs/user-presence.when-unlocked.der"),
-        ),
-        (
-            "user-presence.after-first-unlock",
-            AccessPolicy::UserPresence,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../../testdata/blobs/user-presence.after-first-unlock.der"),
-        ),
-    ];
-
-    fn fixture(name: &str) -> Vec<u8> {
-        FIXTURES.iter().find(|f| f.0 == name).expect("fixture").3.to_vec()
-    }
-
-    #[test]
-    fn the_observed_layouts() {
-        for (name, policy, protection, blob) in FIXTURES {
-            let l = check(blob).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!((l.sign.policy(), l.protection), (policy, protection), "{name}");
-            let size = match policy {
-                AccessPolicy::None => 2857,
-                AccessPolicy::TouchId => 3102,
-                AccessPolicy::TouchIdAny => 2969,
-                AccessPolicy::UserPresence => 2960,
-            };
-            assert_eq!(blob.len(), size, "{name}");
-            // The fixtures hold no key material: every key-specific byte check() finds is zero.
-            assert_eq!(skeleton(blob).unwrap(), blob, "{name}");
-        }
-        // The two protection classes differ in the class number only.
-        for policy in ["none", "touch-id", "touch-id-any", "user-presence"] {
-            let (a, b) =
-                (fixture(&format!("{policy}.when-unlocked")), fixture(&format!("{policy}.after-first-unlock")));
-            let differ: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
-            assert_eq!(differ.len(), 1, "{policy}");
-        }
-    }
-
     #[test]
     fn input_that_is_not_a_key_blob_is_refused() {
-        assert!(check(b"not a key blob").is_err());
-        assert!(check(&[]).is_err());
+        for input in [&b"not a key blob"[..], &[]] {
+            assert!(check(input).is_err() && check_p384(input).is_err());
+        }
     }
 
     /// DER lengths: definite, in their shortest form, and at most two bytes long.

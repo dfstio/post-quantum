@@ -17,8 +17,11 @@ pq-backends = { path = "crates/pq-backends" }
 ml-dsa = "=0.1.2"                # RustCrypto; versions before 0.1.0-rc.5 have published verify bugs
 ml-dsa-lean = "=0.3.0"           # Rust proved in Lean 4 (Charon/Aeneas): no panics, matches FIPS 204
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
-fips204 = { version = "=0.5.0", default-features = false, features = ["default-rng", "ml-dsa-87"] }
-aws-lc-rs = "=1.19.0"
+fips204 = { version = "=0.5.1", default-features = false, features = ["default-rng", "ml-dsa-87"] }
+aws-lc-rs = "=1.19.0"            # also ECDSA P-384
+
+# ECDSA P-384, the classical half of a composite key
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }     # RustCrypto
 
 # Support
 getrandom = { version = "0.4.3", features = ["sys_rng"] }

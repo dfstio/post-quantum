@@ -8,8 +8,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use comfy_table::{Cell, Color};
 
-use pqse::adapters::spki_pem;
+use pq_backends::composite::Half;
 use pqse::apple::{ErrorKind, SeError, blob};
+use pqse::key::{KeyType, LayoutError};
 use pqse::keystore::fingerprint;
 
 use super::{EXIT_ERROR, EXIT_FAIL, EXIT_OK, Global};
@@ -23,7 +24,8 @@ pub struct ListArgs {}
 /// key. Its enforced policy is read from the blob's ACL. A key file from another Mac or user, or
 /// with a blob in a layout pqse does not know, is not opened. After an error that is not about one
 /// key (the Secure Enclave unreachable, for example), the remaining keys are listed without being
-/// opened: they would fail the same way.
+/// opened: they would fail the same way. If the error came from the P-384 half of a composite key,
+/// that goes for the composite keys only.
 pub fn list(g: &Global, _a: ListArgs) -> Result<u8> {
     let ks = g.keystore()?;
     let entries = ks.list()?;
@@ -33,6 +35,7 @@ pub fn list(g: &Global, _a: ListArgs) -> Result<u8> {
     }
     let mut t = new_table(&[
         "label",
+        "algorithm",
         "policy (declared)",
         "protection (declared)",
         "enforced by the Secure Enclave (key blob)",
@@ -41,7 +44,8 @@ pub fn list(g: &Global, _a: ListArgs) -> Result<u8> {
         "check",
     ]);
     let mut problems = 0;
-    let mut stopped: Option<String> = None;
+    // The half that had an error the remaining keys with such a half would share.
+    let mut stopped: Option<Half> = None;
     for entry in entries {
         let rec = match entry {
             Ok(r) => r,
@@ -51,34 +55,46 @@ pub fn list(g: &Global, _a: ListArgs) -> Result<u8> {
                 continue;
             }
         };
-        let (enforced, mismatch, layout_ok) = match rec.blob().map(|b| blob::check(&b)) {
+        let unknown_layout = (!blob::unchecked()).then_some("its blob is not in a layout pqse knows");
+        let (enforced, mismatch, unusable) = match rec.blobs().map(|b| b.layout()) {
             Ok(Ok(l)) => (
                 format!("{}; {}", l.sign.describe(), l.protection),
                 l.sign.policy() != rec.policy_declared || l.protection != rec.protection,
-                true,
+                None,
             ),
-            Ok(Err(e)) => (format!("unknown blob layout: {e}"), true, false),
-            Err(e) => (format!("{e:#}"), true, false),
+            Ok(Err(LayoutError::HalvesDiffer(e))) => (e, true, Some("its halves are not protected alike")),
+            Ok(Err(LayoutError::Unknown(e))) => (format!("unknown blob layout: {e}"), true, unknown_layout),
+            Err(e) => (format!("{e:#}"), true, unknown_layout),
         };
-        let check = if let Some(why) = &stopped {
-            Err(format!("not opened: {why}"))
-        } else if let Err(e) = rec.check_origin() {
-            Err(format!("not opened: {e:#}"))
-        } else if !layout_ok && !blob::unchecked() {
-            Err("not opened: its blob is not in a layout pqse knows".to_owned())
-        } else {
-            rec.open().map(|_| ()).map_err(|e| {
-                if e.downcast_ref::<SeError>().is_some_and(|se| !is_expected_refusal(se.kind)) {
-                    stopped = Some("skipped after the error above".to_owned());
+        let check = match (stopped, rec.key_type()) {
+            (Some(half), Ok(kind)) if kind.halves().contains(&half) => {
+                Err("not opened: skipped after the error above".to_owned())
+            }
+            (_, Err(e)) => Err(format!("not opened: {e:#}")),
+            (_, Ok(_)) => {
+                if let Err(e) = rec.check_origin() {
+                    Err(format!("not opened: {e:#}"))
+                } else if let Some(why) = unusable {
+                    Err(format!("not opened: {why}"))
+                } else {
+                    rec.open().map(|_| ()).map_err(|e| {
+                        if let Some(se) = e.downcast_ref::<SeError>().filter(|se| !is_expected_refusal(se.kind)) {
+                            stopped = Some(se.half.unwrap_or(Half::MlDsa87));
+                        }
+                        format!("{e:#}")
+                    })
                 }
-                format!("{e:#}")
-            })
+            }
         };
         if mismatch || check.is_err() {
             problems += 1;
         }
         t.add_row(vec![
             Cell::new(&rec.label),
+            Cell::new(match rec.key_type() {
+                Ok(KeyType::Composite) => "ML-DSA-87 + P-384",
+                _ => &rec.algorithm,
+            }),
             Cell::new(rec.policy_declared),
             Cell::new(rec.protection),
             Cell::new(if mismatch { format!("{enforced} (MISMATCH)") } else { enforced }).fg(if mismatch {
@@ -87,7 +103,7 @@ pub fn list(g: &Global, _a: ListArgs) -> Result<u8> {
                 Color::Reset
             }),
             Cell::new(&rec.created_at),
-            Cell::new(rec.stored_public_key().map(|pk| fingerprint(&pk[..])).unwrap_or_else(|e| format!("{e:#}"))),
+            Cell::new(rec.stored_public_key().map(|pk| fingerprint(&pk)).unwrap_or_else(|e| format!("{e:#}"))),
             match check {
                 Ok(()) => Cell::new("ok").fg(Color::Green),
                 Err(e) => Cell::new(e).fg(Color::Red),
@@ -124,7 +140,7 @@ pub struct DeleteArgs {
 pub fn delete(g: &Global, a: DeleteArgs) -> Result<u8> {
     let ks = g.keystore()?;
     let rec = ks.load(&a.label)?;
-    let fp = rec.stored_public_key().map(|pk| fingerprint(&pk[..])).unwrap_or_default();
+    let fp = rec.stored_public_key().map(|pk| fingerprint(&pk)).unwrap_or_default();
     if !a.yes {
         if !std::io::stdin().is_terminal() {
             bail!("refusing to delete '{}' without --yes (standard input is not a terminal)", a.label);
@@ -149,11 +165,11 @@ pub fn delete(g: &Global, a: DeleteArgs) -> Result<u8> {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Format {
-    /// 2592 raw bytes (pkEncode)
+    /// Raw bytes: 2592 (pkEncode), or 2689 of a composite key
     Raw,
     Hex,
     Base64,
-    /// SubjectPublicKeyInfo, as OpenSSL reads it
+    /// SubjectPublicKeyInfo. OpenSSL reads the one of an ML-DSA-87 key, not of a composite key
     Pem,
 }
 
@@ -180,7 +196,7 @@ pub fn pubkey(g: &Global, a: PubkeyArgs) -> Result<u8> {
         Format::Raw => pk.to_vec(),
         Format::Hex => format!("{}\n", hex::encode(pk)).into_bytes(),
         Format::Base64 => format!("{}\n", B64.encode(pk)).into_bytes(),
-        Format::Pem => spki_pem(pk).into_bytes(),
+        Format::Pem => key.public_key_pem().into_bytes(),
     };
     match &a.out {
         Some(path) => {

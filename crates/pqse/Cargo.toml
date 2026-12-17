@@ -1,6 +1,6 @@
 [package]
 name = "pqse"
-description = "Demo CLI: ML-DSA-87 keys in the Apple Secure Enclave (CryptoKit), optional Touch ID, signatures checked by seven implementations"
+description = "Demo CLI: ML-DSA-87 keys in the Apple Secure Enclave (CryptoKit), alone or joined with P-384 (RFC 10073), optional Touch ID, signatures checked by seven implementations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

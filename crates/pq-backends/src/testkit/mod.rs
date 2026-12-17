@@ -1,16 +1,18 @@
 //! Shared test material (feature `testkit`), used by this crate's tests and by `pqse`'s tests,
 //! which add Apple CryptoKit and the Secure Enclave to the same runs.
 //!
-//! - [`wycheproof`]: the pinned Wycheproof ML-DSA-87 vectors and their runners;
+//! - [`wycheproof`]: the pinned Wycheproof vectors (ML-DSA-87, ECDSA P-384) and their runners;
 //! - [`accumulated`]: the C2SP/CCTV accumulated key generation and signing test;
 //! - [`matrix`]: key and signature agreement between implementations, and the
 //!   every-signer-against-every-verifier matrix;
-//! - [`mutate`]: mutations of a valid signature that every verifier must reject.
+//! - [`mutate`]: mutations of a valid signature that every verifier must reject;
+//! - [`composite`]: the same for composite keys, with RFC 10073's own vector.
 //!
 //! Sizes come from environment variables, with defaults that keep a debug run short:
 //! `PQ_SIGS` (cases per signer mode), `PQ_ACCUMULATED` (iterations), `PQ_SEED` (RNG seed).
 
 pub mod accumulated;
+pub mod composite;
 pub mod matrix;
 pub mod mutate;
 pub mod wycheproof;

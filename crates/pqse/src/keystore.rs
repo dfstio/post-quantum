@@ -4,8 +4,12 @@
 //! A file holds the Secure Enclave key blob plus metadata. Opening a key checks that the file was
 //! made on this Mac by this user, that the blob is in a layout pqse knows
 //! ([`crate::apple::blob`]), and that the public key inside the blob is the stored one.
-//! Then CryptoKit derives the public key from the blob, which must match too. The policy that
+//! Then macOS derives the public key from the blob, which must match too. The policy that
 //! will actually be enforced is read from the blob's ACL, not from the metadata.
+//!
+//! Version 1 files hold ML-DSA-87 keys. Version 2 files hold composite keys: `public_key` is the
+//! whole composite public key, and `p384` has the blob of the second half. Both blobs are checked
+//! as above, and both halves must be protected alike.
 //!
 //! Deleting a file forgets the key; copies of the file (backups) keep working on this Mac.
 
@@ -21,15 +25,21 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::apple::{AccessPolicy, Protection, SeMlDsa87Key, blob};
-use pq_backends::PK_LEN;
+use crate::apple::{AccessPolicy, Protection, blob};
+use crate::key::{Blobs, KeyType, LayoutError, SeKey};
 
-pub const ALGORITHM: &str = "ML-DSA-87";
-pub const FORMAT_VERSION: u32 = 1;
+/// The version of the key files for a type of key.
+fn format_version(kind: KeyType) -> u32 {
+    match kind {
+        KeyType::MlDsa87 => 1,
+        KeyType::Composite => 2,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyRecord {
     pub version: u32,
+    /// [`KeyType::algorithm`].
     pub algorithm: String,
     pub label: String,
     /// RFC 3339, UTC.
@@ -39,12 +49,15 @@ pub struct KeyRecord {
     pub policy_declared: AccessPolicy,
     pub ac_flags: String,
     pub protection: Protection,
-    /// Raw public key (pkEncode), base64.
+    /// Raw public key (pkEncode; for a composite key followed by the P-384 point), base64.
     pub public_key: String,
     pub public_key_sha256: String,
     /// `SecureEnclave.MLDSA87.PrivateKey.dataRepresentation`, base64.
     pub se_blob: String,
     pub se_blob_len: usize,
+    /// The P-384 half of a composite key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p384: Option<P384Record>,
     /// The hardware UUID of the Mac that made the key (`gethostuuid`). A key file without it is
     /// refused (`check_origin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,11 +67,19 @@ pub struct KeyRecord {
     pub uid: Option<u32>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct P384Record {
+    /// The key blob as the Security framework returns it (`kSecAttrTokenOID`), base64.
+    pub se_blob: String,
+    pub se_blob_len: usize,
+}
+
 impl KeyRecord {
-    pub fn new(label: &str, policy: AccessPolicy, protection: Protection, key: &SeMlDsa87Key) -> Result<Self> {
+    pub fn new(label: &str, policy: AccessPolicy, protection: Protection, key: &SeKey) -> Result<Self> {
+        let blobs = key.blobs();
         Ok(KeyRecord {
-            version: FORMAT_VERSION,
-            algorithm: ALGORITHM.to_owned(),
+            version: format_version(key.key_type()),
+            algorithm: key.key_type().algorithm().to_owned(),
             label: label.to_owned(),
             created_at: rfc3339_now(),
             policy_declared: policy,
@@ -66,63 +87,75 @@ impl KeyRecord {
             protection,
             public_key: B64.encode(key.public_key()),
             public_key_sha256: hex::encode(Sha256::digest(key.public_key())),
-            se_blob: B64.encode(key.blob()),
-            se_blob_len: key.blob().len(),
+            se_blob: B64.encode(&blobs.mldsa),
+            se_blob_len: blobs.mldsa.len(),
+            p384: blobs.p384.map(|b| P384Record { se_blob: B64.encode(&b), se_blob_len: b.len() }),
             host_uuid: Some(host_uuid()?),
             uid: Some(current_uid()),
         })
     }
 
-    pub fn blob(&self) -> Result<Vec<u8>> {
-        let blob = B64.decode(&self.se_blob).context("se_blob is not base64")?;
+    /// The type of the key. The file's version, its algorithm and whether it has a P-384 half must
+    /// agree on it.
+    pub fn key_type(&self) -> Result<KeyType> {
+        let kind = self.type_by_halves();
         ensure!(
-            blob.len() == self.se_blob_len,
-            "se_blob is {} bytes, se_blob_len says {}",
-            blob.len(),
-            self.se_blob_len
+            self.version == format_version(kind) && self.algorithm == kind.algorithm(),
+            "key '{}': its file contradicts itself (format version {}, algorithm {}, {} P-384 half)",
+            self.label,
+            self.version,
+            self.algorithm,
+            if self.p384.is_some() { "with a" } else { "no" }
         );
-        Ok(blob)
+        Ok(kind)
+    }
+
+    fn type_by_halves(&self) -> KeyType {
+        if self.p384.is_some() { KeyType::Composite } else { KeyType::MlDsa87 }
+    }
+
+    pub fn blobs(&self) -> Result<Blobs> {
+        let decode = |blob: &str, len: usize, what: &str| {
+            let blob = B64.decode(blob).with_context(|| format!("{what} is not base64"))?;
+            ensure!(blob.len() == len, "{what} is {} bytes, {what}_len says {len}", blob.len());
+            Ok(blob)
+        };
+        Ok(Blobs {
+            mldsa: decode(&self.se_blob, self.se_blob_len, "se_blob")?,
+            p384: self.p384.as_ref().map(|p| decode(&p.se_blob, p.se_blob_len, "p384.se_blob")).transpose()?,
+        })
     }
 
     /// The public key as stored (not yet checked against the blob).
-    pub fn stored_public_key(&self) -> Result<Box<[u8; PK_LEN]>> {
+    pub fn stored_public_key(&self) -> Result<Vec<u8>> {
         let pk = B64.decode(&self.public_key).context("public_key is not base64")?;
-        let pk: [u8; PK_LEN] = pk
-            .try_into()
-            .map_err(|v: Vec<u8>| anyhow::anyhow!("public_key is {} bytes, expected {PK_LEN}", v.len()))?;
-        Ok(Box::new(pk))
+        let expected = self.type_by_halves().public_key_len();
+        ensure!(pk.len() == expected, "public_key is {} bytes, expected {expected}", pk.len());
+        Ok(pk)
     }
 
-    /// Checks the file (see the module documentation), then loads the blob into the Secure
-    /// Enclave (no dialog) and checks that the public key it yields is the stored one.
-    pub fn open(&self) -> Result<SeMlDsa87Key> {
-        ensure!(self.algorithm == ALGORITHM, "key '{}' is {}, not {ALGORITHM}", self.label, self.algorithm);
+    /// Checks the file (see the module documentation), then loads the key into the Secure Enclave
+    /// (no dialog), which must give the stored public key.
+    pub fn open(&self) -> Result<SeKey> {
+        self.key_type()?;
         self.check_origin()?;
-        let blob = self.blob()?;
+        let blobs = self.blobs()?;
         let stored = self.stored_public_key()?;
-        if !blob::unchecked() {
-            let layout = blob::check(&blob)
-                .map_err(|e| anyhow!("key '{}': its key blob is not in a layout pqse knows: {e}", self.label))?;
-            if layout.public_key != stored {
-                bail!(
-                    "key '{}': the blob holds public key {}, the file says {}; the key file was modified",
-                    self.label,
-                    fingerprint(&layout.public_key[..]),
-                    fingerprint(&stored[..])
-                );
+        match blobs.layout() {
+            Ok(layout) => ensure!(
+                layout.public_key == stored,
+                "key '{}': the blob holds public key {}, the file says {}; the key file was modified",
+                self.label,
+                fingerprint(&layout.public_key),
+                fingerprint(&stored)
+            ),
+            Err(LayoutError::HalvesDiffer(e)) => bail!("key '{}': {e}", self.label),
+            Err(LayoutError::Unknown(_)) if blob::unchecked() => {}
+            Err(LayoutError::Unknown(e)) => {
+                bail!("key '{}': its key blob is not in a layout pqse knows: {e}", self.label)
             }
         }
-        let key =
-            SeMlDsa87Key::load(blob).with_context(|| format!("the Secure Enclave cannot load key '{}'", self.label))?;
-        if key.public_key() != stored.as_ref() {
-            bail!(
-                "key '{}': the public key derived from the Secure Enclave blob ({}) differs from the stored one ({}); the key file was modified",
-                self.label,
-                fingerprint(key.public_key()),
-                fingerprint(&stored[..])
-            );
-        }
-        Ok(key)
+        SeKey::load(blobs, &stored).with_context(|| format!("the Secure Enclave cannot load key '{}'", self.label))
     }
 
     /// Refuses a key file made on another Mac or by another user (its blob was wrapped for
@@ -179,7 +212,8 @@ pub fn current_uid() -> u32 {
     unsafe { getuid() }
 }
 
-/// "SHA256:ab12cd34…" over the raw public key: first 16 bytes, grouped.
+/// "SHA256:ab12cd34…" over the raw public key (of a composite key: both halves): first 16 bytes,
+/// grouped.
 pub fn fingerprint(pk: &[u8]) -> String {
     let h = hex::encode(&Sha256::digest(pk)[..16]);
     let groups: Vec<&str> = (0..h.len()).step_by(8).map(|i| &h[i..i + 8]).collect();
@@ -245,7 +279,7 @@ impl Keystore {
             true => format!("read {}", path.display()),
         })?;
         let rec: KeyRecord = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-        ensure!(rec.version == FORMAT_VERSION, "{}: unknown format version {}", path.display(), rec.version);
+        ensure!((1..=2).contains(&rec.version), "{}: unknown format version {}", path.display(), rec.version);
         ensure!(rec.label == label, "{}: file is for label '{}'", path.display(), rec.label);
         Ok(rec)
     }
@@ -324,7 +358,7 @@ mod tests {
 
     #[test]
     fn fingerprint_shape() {
-        let f = fingerprint(&[0u8; PK_LEN]);
+        let f = fingerprint(&[0u8; 2592]);
         assert!(f.starts_with("SHA256:") && f.matches(':').count() == 4, "{f}");
     }
 }

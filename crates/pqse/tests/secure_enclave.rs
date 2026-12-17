@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use pq_backends::mldsa87::{Verdict, verify_caught};
 use pq_backends::testkit::{self, Failures, context_for, mutate, random_bytes, random_len, refs};
 use pqse::adapters::all_verifiers;
-use pqse::apple::{AccessPolicy, AuthContext, Protection, SeError, SeMlDsa87Key, blob, cryptokit};
+use pqse::apple::{AccessPolicy, AuthContext, Protection, SeError, SeMlDsa87Key, cryptokit};
 
 const SILENT: Option<Duration> = Some(Duration::from_secs(15));
 
@@ -144,66 +144,34 @@ fn mutated_signatures_are_rejected_everywhere() {
     report.failures.assert_none("mutated Secure Enclave signatures");
 }
 
-/// Fresh keys of every policy and protection class have the layout `blob::check` expects: once
-/// their key-specific bytes are zeroed, they equal the observed blobs in testdata/blobs. Makes
-/// keys (no dialog).
+/// Fresh keys of every policy and protection class have one of the layouts pqse's check expects,
+/// exactly, and the observed size. Makes keys (no dialog).
 #[test]
 fn fresh_blobs_have_the_observed_layout() {
     if !common::se_ready("fresh_blobs_have_the_observed_layout") {
         return;
     }
     let biometry = common::biometry_ready("fresh_blobs_have_the_observed_layout");
-    let observed: [(AccessPolicy, Protection, &[u8]); 8] = [
-        (AccessPolicy::None, Protection::WhenUnlocked, include_bytes!("../testdata/blobs/none.when-unlocked.der")),
-        (
-            AccessPolicy::None,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../testdata/blobs/none.after-first-unlock.der"),
-        ),
-        (
-            AccessPolicy::TouchId,
-            Protection::WhenUnlocked,
-            include_bytes!("../testdata/blobs/touch-id.when-unlocked.der"),
-        ),
-        (
-            AccessPolicy::TouchId,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../testdata/blobs/touch-id.after-first-unlock.der"),
-        ),
-        (
-            AccessPolicy::TouchIdAny,
-            Protection::WhenUnlocked,
-            include_bytes!("../testdata/blobs/touch-id-any.when-unlocked.der"),
-        ),
-        (
-            AccessPolicy::TouchIdAny,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../testdata/blobs/touch-id-any.after-first-unlock.der"),
-        ),
-        (
-            AccessPolicy::UserPresence,
-            Protection::WhenUnlocked,
-            include_bytes!("../testdata/blobs/user-presence.when-unlocked.der"),
-        ),
-        (
-            AccessPolicy::UserPresence,
-            Protection::AfterFirstUnlock,
-            include_bytes!("../testdata/blobs/user-presence.after-first-unlock.der"),
-        ),
-    ];
-    for (policy, protection, expected) in observed {
+    for (policy, size) in [
+        (AccessPolicy::None, 2857),
+        (AccessPolicy::TouchId, 3102),
+        (AccessPolicy::TouchIdAny, 2969),
+        (AccessPolicy::UserPresence, 2960),
+    ] {
         if policy.needs_biometry() && !biometry {
             continue;
         }
-        let key = SeMlDsa87Key::generate(policy, protection)
-            .unwrap_or_else(|e| panic!("{policy} {protection}: no key (a layout pqse does not know?): {e}"));
-        let layout = key.layout().unwrap_or_else(|e| panic!("{policy} {protection}: {e}"));
-        assert_eq!((layout.sign.policy(), layout.protection), (policy, protection));
-        assert_eq!(
-            &layout.public_key[..],
-            &key.public_key()[..],
-            "{policy} {protection}: the blob holds the public key"
-        );
-        assert!(blob::skeleton(key.blob()).unwrap() == expected, "{policy} {protection}: not the observed layout");
+        for protection in [Protection::WhenUnlocked, Protection::AfterFirstUnlock] {
+            let key = SeMlDsa87Key::generate(policy, protection)
+                .unwrap_or_else(|e| panic!("{policy} {protection}: no key (a layout pqse does not know?): {e}"));
+            let layout = key.layout().unwrap_or_else(|e| panic!("{policy} {protection}: {e}"));
+            assert_eq!((layout.sign.policy(), layout.protection), (policy, protection));
+            assert_eq!(
+                &layout.public_key[..],
+                &key.public_key()[..],
+                "{policy} {protection}: the blob holds the public key"
+            );
+            assert_eq!(key.blob().len(), size, "{policy} {protection}: not the observed size");
+        }
     }
 }

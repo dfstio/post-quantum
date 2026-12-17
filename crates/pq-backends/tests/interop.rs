@@ -5,6 +5,7 @@
 //! mode); defaults 100 (debug) / 1000 (release). `PQ_SEED` replays a run.
 
 use pq_backends::mldsa87::{seed_signers, verifiers};
+use pq_backends::p384;
 use pq_backends::testkit::{self, Failures, matrix, refs};
 
 #[test]
@@ -55,13 +56,10 @@ fn reported_versions_match_cargo_lock() {
             locked.entry(n).or_insert_with(Vec::new).push(v.trim_matches('"').to_owned());
         }
     }
-    for v in verifiers() {
-        let (krate, version) = v.info().version.split_once(' ').expect("\"crate version\"");
+    let infos = verifiers().into_iter().map(|v| v.info()).chain(p384::verifiers().into_iter().map(|v| v.info()));
+    for info in infos {
+        let (krate, version) = info.version.split_once(' ').expect("\"crate version\"");
         let found = locked.get(krate).cloned().unwrap_or_default();
-        assert!(
-            found.iter().any(|f| f == version),
-            "{}: reports {krate} {version}, Cargo.lock has {found:?}",
-            v.info().id
-        );
+        assert!(found.iter().any(|f| f == version), "{}: reports {krate} {version}, Cargo.lock has {found:?}", info.id);
     }
 }

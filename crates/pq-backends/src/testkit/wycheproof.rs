@@ -1,11 +1,13 @@
-//! Wycheproof ML-DSA-87 vectors (C2SP/wycheproof, pinned; see testdata/wycheproof/PROVENANCE.md).
+//! Wycheproof vectors (C2SP/wycheproof, pinned; see testdata/wycheproof/PROVENANCE.md).
 //!
 //! - `mldsa_87_verify_test`: 241 (public key, message, context, signature) cases, 71 valid and
 //!   170 invalid, many of them edge cases of the verification algorithm.
 //! - `mldsa_87_sign_seed_test`: 96 cases giving the seed ξ, the public key and the
 //!   deterministic signature: key generation and signing known answers.
+//! - `ecdsa_secp384r1_sha384_test`: 504 (public key, message, DER signature) cases, 194 valid and
+//!   310 invalid: the P-384 half of a composite key.
 //!
-//! Rules for the verify run ([`run_verify`]):
+//! Rules for the verify runs ([`run_verify`] and [`run_verify_p384`]):
 //! - an invalid case accepted by any verifier is a failure, always;
 //! - a valid case rejected is a failure unless the (verifier, tcId) pair is on the explicit
 //!   allowlist given by the caller, with a reason; allowlist entries may only name valid cases
@@ -23,7 +25,7 @@ use super::{Failures, short_hex};
 use crate::mldsa87::{
     CtxSupport, Rnd, SeedSigner, SignError, Verdict, Verifier, public_key_caught, sign_caught, verify_caught,
 };
-use crate::{PK_LEN, SEED_LEN, SIG_LEN};
+use crate::{PK_LEN, SEED_LEN, SIG_LEN, p384};
 
 const VERIFY_GZ: &[u8] = include_bytes!("../../testdata/wycheproof/mldsa_87_verify_test.json.gz");
 const VERIFY_SHA256: &str = "54adffe10f6dad7941ffd97f77ad4e5c85cb3a54d44cf5ce1c95cb1757b9ba14";
@@ -32,6 +34,10 @@ const VERIFY_TESTS: usize = 241;
 const SIGN_SEED_GZ: &[u8] = include_bytes!("../../testdata/wycheproof/mldsa_87_sign_seed_test.json.gz");
 const SIGN_SEED_SHA256: &str = "6e801c2916fee64e71cd845928513726cdbfe688ef41be4544e472e4d8742c8e";
 const SIGN_SEED_TESTS: usize = 96;
+
+const P384_GZ: &[u8] = include_bytes!("../../testdata/wycheproof/ecdsa_secp384r1_sha384_test.json.gz");
+const P384_SHA256: &str = "8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc";
+const P384_TESTS: usize = 504;
 
 /// tcId of the "missing reduction" forgery (eprint 2026/1032). Never allowlistable.
 pub const FORGERY_TC: u32 = 241;
@@ -206,6 +212,73 @@ pub fn sign_cases() -> Vec<SignCase> {
     cases
 }
 
+#[derive(Deserialize)]
+struct WP384Group {
+    #[serde(rename = "publicKey")]
+    public_key: WP384Key,
+    #[serde(rename = "publicKeyDer")]
+    public_key_der: String,
+    sha: String,
+    tests: Vec<WP384Test>,
+}
+
+#[derive(Deserialize)]
+struct WP384Key {
+    curve: String,
+    uncompressed: String,
+}
+
+#[derive(Deserialize)]
+struct WP384Test {
+    #[serde(rename = "tcId")]
+    tc_id: u32,
+    comment: String,
+    msg: String,
+    sig: String,
+    result: String,
+    flags: Vec<String>,
+}
+
+/// One ECDSA P-384 verification test (SHA-384, DER signature).
+#[derive(Clone, Debug)]
+pub struct P384Case {
+    pub tc_id: u32,
+    pub comment: String,
+    /// The uncompressed point.
+    pub pk: Vec<u8>,
+    /// SubjectPublicKeyInfo DER of `pk`.
+    pub pk_der: Vec<u8>,
+    pub msg: Vec<u8>,
+    pub sig: Vec<u8>,
+    pub valid: bool,
+    pub flags: Vec<String>,
+}
+
+pub fn p384_cases() -> Vec<P384Case> {
+    let json = gunzip_checked(P384_GZ, P384_SHA256, "ecdsa_secp384r1_sha384_test");
+    let file: WFile<WP384Group> = serde_json::from_slice(&json).expect("ecdsa_secp384r1_sha384_test: JSON");
+    assert_eq!(file.algorithm, "ECDSA");
+    let mut cases = Vec::new();
+    for g in file.test_groups {
+        assert_eq!((g.public_key.curve.as_str(), g.sha.as_str()), ("secp384r1", "SHA-384"));
+        for t in g.tests {
+            cases.push(P384Case {
+                tc_id: t.tc_id,
+                comment: t.comment,
+                pk: unhex(&g.public_key.uncompressed, "publicKey", t.tc_id),
+                pk_der: unhex(&g.public_key_der, "publicKeyDer", t.tc_id),
+                msg: unhex(&t.msg, "msg", t.tc_id),
+                sig: unhex(&t.sig, "sig", t.tc_id),
+                valid: expected_valid(&t.result, t.tc_id),
+                flags: t.flags,
+            });
+        }
+    }
+    assert_eq!(cases.len(), file.number_of_tests);
+    assert_eq!(cases.len(), P384_TESTS);
+    cases
+}
+
 /// Excuses one verifier rejecting one *valid* case, with the reason written down.
 #[derive(Clone, Copy, Debug)]
 pub struct Allow {
@@ -226,6 +299,8 @@ pub struct Tally {
 
 #[derive(Debug, Default)]
 pub struct VerifyReport {
+    /// The algorithm.
+    pub what: &'static str,
     pub cases: usize,
     pub verdicts: usize,
     pub per_verifier: BTreeMap<String, Tally>,
@@ -236,7 +311,7 @@ pub struct VerifyReport {
 
 impl VerifyReport {
     pub fn summary(&self) -> String {
-        let mut s = format!("Wycheproof verify: {} cases, {} verdicts\n", self.cases, self.verdicts);
+        let mut s = format!("Wycheproof verify, {}: {} cases, {} verdicts\n", self.what, self.cases, self.verdicts);
         for (id, t) in &self.per_verifier {
             s.push_str(&format!(
                 "  {id:<11} valid accepted {:>3}  invalid rejected {:>3}  unsupported {:>2}  allowlisted {:>2}  wrong {:>2}\n",
@@ -250,15 +325,61 @@ impl VerifyReport {
     }
 }
 
-/// Runs every verify case through every verifier. See the module docs for the rules.
+/// Runs every ML-DSA-87 verify case through every verifier. See the module docs for the rules.
 pub fn run_verify(verifiers: &[&dyn Verifier], allow: &[Allow]) -> VerifyReport {
     let cases = verify_cases();
-    let mut report = VerifyReport { cases: cases.len(), ..Default::default() };
+    assert!(cases.iter().any(|c| c.tc_id == FORGERY_TC && !c.valid), "tc {FORGERY_TC} is the forgery");
+    let judged = cases.iter().map(|c| Judged {
+        tc_id: c.tc_id,
+        comment: &c.comment,
+        flags: &c.flags,
+        valid: c.valid,
+        verdicts: verifiers
+            .iter()
+            .map(|v| {
+                let ctx = c.ctx.as_deref();
+                (v.info().id, verify_caught(*v, &c.pk, &c.msg, ctx, &c.sig), v.ctx_support().allows(ctx))
+            })
+            .collect(),
+    });
+    report("ML-DSA-87", judged, allow)
+}
+
+/// Runs every ECDSA P-384 case through every verifier. See the module docs for the rules.
+pub fn run_verify_p384(verifiers: &[&dyn p384::Verifier], allow: &[Allow]) -> VerifyReport {
+    let cases = p384_cases();
+    let judged = cases.iter().map(|c| Judged {
+        tc_id: c.tc_id,
+        comment: &c.comment,
+        flags: &c.flags,
+        valid: c.valid,
+        verdicts: verifiers
+            .iter()
+            .map(|v| (v.info().id, p384::verify_caught(*v, &c.pk, &c.msg, &c.sig), true))
+            .collect(),
+    });
+    report("ECDSA P-384", judged, allow)
+}
+
+/// One case with the verdict of every verifier.
+struct Judged<'a> {
+    tc_id: u32,
+    comment: &'a str,
+    flags: &'a [String],
+    valid: bool,
+    /// (verifier, verdict, whether its API can express the case).
+    verdicts: Vec<(&'static str, Verdict, bool)>,
+}
+
+/// Applies the rules in the module docs.
+fn report<'a>(what: &'static str, cases: impl Iterator<Item = Judged<'a>>, allow: &[Allow]) -> VerifyReport {
+    let cases: Vec<Judged> = cases.collect();
+    let mut report = VerifyReport { what, cases: cases.len(), ..Default::default() };
     for a in allow {
         let case = cases.iter().find(|c| c.tc_id == a.tc_id);
         match case {
             None => report.failures.push(format!("allowlist names unknown tc {}", a.tc_id)),
-            Some(c) if !c.valid || c.tc_id == FORGERY_TC => report
+            Some(c) if !c.valid => report
                 .failures
                 .push(format!("allowlist names tc {} ({}): only valid cases can be allowlisted", a.tc_id, c.comment)),
             Some(_) => {}
@@ -267,19 +388,18 @@ pub fn run_verify(verifiers: &[&dyn Verifier], allow: &[Allow]) -> VerifyReport 
     let mut used = vec![false; allow.len()];
     for case in &cases {
         let mut decisions: Vec<(&str, bool)> = Vec::new();
-        for v in verifiers {
-            let id = v.info().id;
+        for (id, verdict, expressible) in &case.verdicts {
+            let id = *id;
             let tally = report.per_verifier.entry(id.to_owned()).or_default();
-            let verdict = verify_caught(*v, &case.pk, &case.msg, case.ctx.as_deref(), &case.sig);
             report.verdicts += 1;
             let tag = format!("tc {} ({}) {id}", case.tc_id, case.comment);
-            match (&verdict, case.valid) {
+            match (verdict, case.valid) {
                 (Verdict::Panic(p), _) => {
                     tally.wrong += 1;
                     report.failures.push(format!("{tag}: PANIC {p}"));
                 }
                 (Verdict::Unsupported(why), _) => {
-                    if v.ctx_support().allows(case.ctx.as_deref()) {
+                    if *expressible {
                         tally.wrong += 1;
                         report.failures.push(format!("{tag}: unsupported although expressible: {why}"));
                     } else {
@@ -473,14 +593,17 @@ fn rnd_name(rnd: Rnd) -> &'static str {
 pub fn inventory() -> String {
     let v = verify_cases();
     let s = sign_cases();
+    let p = p384_cases();
     let valid = v.iter().filter(|c| c.valid).count();
     let with_ctx = v.iter().filter(|c| c.ctx.is_some()).count();
     let pk_ok = v.iter().filter(|c| c.pk.len() == PK_LEN).count();
     let sig_ok = v.iter().filter(|c| c.sig.len() == SIG_LEN).count();
     let ctx_full = CtxSupport::Full.allows(None);
     format!(
-        "verify: {} cases ({valid} valid, {with_ctx} with a context field, {pk_ok} with a {PK_LEN}-byte key, {sig_ok} with a {SIG_LEN}-byte signature); sign_seed: {} cases; full ctx support sanity: {ctx_full}",
+        "verify: {} cases ({valid} valid, {with_ctx} with a context field, {pk_ok} with a {PK_LEN}-byte key, {sig_ok} with a {SIG_LEN}-byte signature); sign_seed: {} cases; full ctx support sanity: {ctx_full}; ECDSA P-384: {} cases ({} valid)",
         v.len(),
-        s.len()
+        s.len(),
+        p.len(),
+        p.iter().filter(|c| c.valid).count()
     )
 }

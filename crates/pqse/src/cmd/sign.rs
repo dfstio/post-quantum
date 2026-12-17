@@ -8,12 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 
-use pq_backends::mldsa87::{RustCrypto, Verifier, verify_caught};
-use pqse::adapters::CryptoKit;
+use pq_backends::{mldsa87, p384};
+use pqse::adapters::{CryptoKit, Verifiers};
 use pqse::apple::{AccessPolicy, AuthContext, ErrorKind, MAX_MESSAGE_LEN, SeError};
+use pqse::key::KeyType;
 
 use super::{ContextInput, EXIT_FAIL, EXIT_OK, Global, MessageInput, print_se_error_detail, short_digest};
-use crate::report::format_duration;
+use crate::report::{format_duration, run_verifiers};
 
 /// Watchdog for operations that must not show a dialog: if one appears anyway, it is canceled.
 pub const SILENT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,7 +30,8 @@ pub struct Args {
     #[command(flatten)]
     context: ContextInput,
 
-    /// Write the raw 4627-byte signature to FILE [default: base64 on standard output]
+    /// Write the raw signature (4627 bytes; composite: at most 4731) to FILE [default: base64 on
+    /// standard output]
     #[arg(short, long, value_name = "FILE")]
     out: Option<PathBuf>,
 
@@ -59,17 +61,19 @@ pub fn is_refusal(kind: ErrorKind) -> bool {
     )
 }
 
-pub fn default_reason(msg: &[u8], label: &str) -> String {
-    format!("sign {} bytes ({}) with ML-DSA-87 key '{label}'", msg.len(), short_digest(msg))
+fn default_reason(msg: &[u8], kind: KeyType, label: &str) -> String {
+    format!("sign {} bytes ({}) with {} key '{label}'", msg.len(), short_digest(msg), kind.name())
 }
 
 pub fn run(g: &Global, a: Args) -> Result<u8> {
     let ks = g.keystore()?;
     let rec = ks.load(&a.label)?;
+    let kind = rec.key_type()?;
     // Read and check every input first, so that a bad one fails before any dialog.
     let msg = a.message.read()?;
+    // The halves of a composite key sign a hash of the message: its length does not matter.
     ensure!(
-        msg.len() <= MAX_MESSAGE_LEN,
+        msg.len() <= MAX_MESSAGE_LEN || kind == KeyType::Composite,
         "the message is {} bytes; pqse signs at most {MAX_MESSAGE_LEN} (1 MiB, the longest message measured \
          with the Secure Enclave). To sign a larger file, sign its SHA-256 digest.",
         msg.len()
@@ -105,12 +109,15 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
                 return Ok(EXIT_FAIL);
             }
             eprintln!("Secure Enclave refused silent signing ({}) → requesting authentication…", e.code());
-            let reason = a.reason.clone().unwrap_or_else(|| default_reason(&msg, &a.label));
+            let reason = a.reason.clone().unwrap_or_else(|| default_reason(&msg, kind, &a.label));
             let auth = AuthContext::prompting(&reason);
             let start = Instant::now();
-            match key.sign(&msg, ctx, &auth, Some(Duration::from_secs(a.timeout))) {
-                Ok(sig) => {
+            match key.sign_prompting(&msg, ctx, &auth, &reason, Duration::from_secs(a.timeout)) {
+                Ok((sig, dialogs)) => {
                     eprintln!("Authenticated and signed in {}.", format_duration(start.elapsed()));
+                    if dialogs > 1 {
+                        eprintln!("  note: the P-384 half needed a dialog of its own");
+                    }
                     sig
                 }
                 Err(e) => return refused(&e),
@@ -119,31 +126,46 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
         Err(e) => return refused(&e),
     };
 
-    // The signature leaves pqse only if two unrelated implementations accept it.
-    let checks: [&dyn Verifier; 2] = [&CryptoKit, &RustCrypto];
-    for v in checks {
-        let verdict = verify_caught(v, key.public_key(), &msg, ctx, sig.as_slice());
-        if !verdict.is_accept() {
+    // The signature leaves pqse only if two unrelated implementations accept it: for a composite
+    // key, two for each half.
+    let checkers = Verifiers {
+        mldsa: vec![Box::new(CryptoKit), Box::new(mldsa87::RustCrypto)],
+        p384: vec![Box::new(CryptoKit), Box::new(p384::RustCrypto)],
+    };
+    let checks = run_verifiers(kind, &checkers, key.public_key(), &msg, ctx, &sig);
+    for c in &checks {
+        if !c.verdict.is_accept() {
+            let what = match kind {
+                KeyType::MlDsa87 => "signature".to_owned(),
+                KeyType::Composite => format!("signature ({} half)", c.half),
+            };
             bail!(
-                "the Secure Enclave's signature failed verification by {}: {} {}",
-                v.info().version,
-                verdict.label(),
-                verdict.reason()
+                "the Secure Enclave's {what} failed verification by {}: {} {}",
+                c.version,
+                c.verdict.label(),
+                c.verdict.reason()
             );
         }
     }
-    eprintln!(
-        "Verified by {} and {}. ML-DSA-87 signing is randomized: signing again gives different bytes.",
-        CryptoKit.info().id,
-        RustCrypto.info().version
-    );
+    match &checks[..] {
+        [apple, rust] => eprintln!(
+            "Verified by {} and {}. ML-DSA-87 signing is randomized: signing again gives different bytes.",
+            apple.id, rust.version
+        ),
+        [apple, rust, _, rust_p384] => eprintln!(
+            "Both halves verified, by {} and by RustCrypto ({}, {}). Signing is randomized: signing again gives \
+             different bytes.",
+            apple.id, rust.version, rust_p384.version
+        ),
+        _ => bail!("the signature was checked by {} implementations, not by two for each half", checks.len()),
+    }
 
     match &a.out {
         Some(path) => {
-            std::fs::write(path, sig.as_slice()).with_context(|| format!("write {}", path.display()))?;
+            std::fs::write(path, &sig).with_context(|| format!("write {}", path.display()))?;
             eprintln!("Wrote {} ({} bytes).", path.display(), sig.len());
         }
-        None => writeln!(std::io::stdout(), "{}", B64.encode(sig.as_slice()))?,
+        None => writeln!(std::io::stdout(), "{}", B64.encode(&sig))?,
     }
     Ok(EXIT_OK)
 }

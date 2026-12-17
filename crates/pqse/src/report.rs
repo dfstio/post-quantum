@@ -4,7 +4,11 @@ use std::time::{Duration, Instant};
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{Cell, Color, ContentArrangement, Table};
-use pq_backends::mldsa87::{Verdict, Verifier, verify_caught};
+use pq_backends::common::{Info, Verdict};
+use pq_backends::composite::{Half, LABEL, Parts};
+use pq_backends::mldsa87::verify_caught;
+use pqse::adapters::Verifiers;
+use pqse::key::KeyType;
 
 /// A table in the house style.
 pub fn new_table(header: &[&str]) -> Table {
@@ -13,32 +17,48 @@ pub fn new_table(header: &[&str]) -> Table {
     t
 }
 
-/// One verifier's verdict on one signature.
+/// One verifier's verdict on one signature, or on one half of a composite signature.
 pub struct VerifyRow {
+    pub half: Half,
     pub id: &'static str,
     pub version: &'static str,
     pub lineage: &'static str,
+    /// Whether the implementation's API can take this input at all (aws-lc takes no context
+    /// string, so neither the ML-DSA-87 half of a composite signature).
+    pub expressible: bool,
     pub verdict: Verdict,
     pub elapsed: Duration,
 }
 
+/// Gives the signature to every verifier. Of a composite signature each verifier judges the half it
+/// knows; the rows of the ML-DSA-87 half come first.
 pub fn run_verifiers(
-    verifiers: &[Box<dyn Verifier>],
+    kind: KeyType,
+    verifiers: &Verifiers,
     pk: &[u8],
     msg: &[u8],
     ctx: Option<&[u8]>,
     sig: &[u8],
 ) -> Vec<VerifyRow> {
-    verifiers
-        .iter()
-        .map(|v| {
-            let start = Instant::now();
-            let verdict = verify_caught(v.as_ref(), pk, msg, ctx, sig);
-            let elapsed = start.elapsed();
-            let info = v.info();
-            VerifyRow { id: info.id, version: info.version, lineage: info.lineage, verdict, elapsed }
-        })
-        .collect()
+    let row = |half, info: &Info, expressible, judge: &dyn Fn() -> Verdict| {
+        let start = Instant::now();
+        let verdict = judge();
+        let elapsed = start.elapsed();
+        VerifyRow { half, id: info.id, version: info.version, lineage: info.lineage, expressible, verdict, elapsed }
+    };
+    if kind == KeyType::MlDsa87 {
+        let judge = |v| verify_caught(v, pk, msg, ctx, sig);
+        return (verifiers.mldsa.iter())
+            .map(|v| row(Half::MlDsa87, v.info(), v.ctx_support().allows(ctx), &|| judge(v.as_ref())))
+            .collect();
+    }
+    let parts = Parts::new(pk, msg, ctx, sig);
+    let mldsa = verifiers.mldsa.iter().map(|v| {
+        let expressible = v.ctx_support().allows(Some(&LABEL[..]));
+        row(Half::MlDsa87, v.info(), expressible, &|| parts.verify_mldsa(v.as_ref()))
+    });
+    let p384 = verifiers.p384.iter().map(|v| row(Half::P384, v.info(), true, &|| parts.verify_p384(v.as_ref())));
+    mldsa.chain(p384).collect()
 }
 
 /// Verdict counts.
@@ -51,12 +71,15 @@ pub struct Tally {
 }
 
 impl Tally {
-    pub fn of(rows: &[VerifyRow]) -> Self {
-        let mut t = Tally::default();
-        for r in rows {
-            t.add(&r.verdict);
-        }
-        t
+    /// The verdicts on each half of a signature (an ML-DSA-87 signature counts as one half). A half
+    /// no verifier looked at is there too, with nothing counted.
+    pub fn by_half(kind: KeyType, rows: &[VerifyRow]) -> Vec<(Half, Tally)> {
+        let of = |half| {
+            let mut t = Tally::default();
+            rows.iter().filter(|r| r.half == half).for_each(|r| t.add(&r.verdict));
+            (half, t)
+        };
+        kind.halves().iter().map(|&half| of(half)).collect()
     }
 
     pub fn add(&mut self, v: &Verdict) {
@@ -68,9 +91,14 @@ impl Tally {
         }
     }
 
+    /// The implementations that could judge the signature.
+    pub fn judged(&self) -> usize {
+        self.accepted + self.rejected + self.panicked
+    }
+
     /// Every implementation that could judge the signature accepted it (and one at least could).
     pub fn all_accept(&self) -> bool {
-        self.accepted > 0 && self.rejected == 0 && self.panicked == 0
+        self.accepted > 0 && self.accepted == self.judged()
     }
 }
 
@@ -83,19 +111,37 @@ pub fn verdict_cell(v: &Verdict) -> Cell {
     Cell::new(v.label()).fg(color)
 }
 
-pub fn print_verify_table(rows: &[VerifyRow]) {
-    let mut t = new_table(&["verifier", "implementation", "lineage", "verdict", "detail", "time"]);
+pub fn print_verify_table(kind: KeyType, rows: &[VerifyRow]) {
+    let mut t = verifier_table(kind, &["implementation", "lineage", "verdict", "detail", "time"]);
     for r in rows {
-        t.add_row(vec![
-            Cell::new(r.id),
+        let mut cells = verifier_cells(kind, r.half, r.id);
+        cells.extend([
             Cell::new(r.version),
             Cell::new(r.lineage),
             verdict_cell(&r.verdict),
             Cell::new(r.verdict.reason()),
             Cell::new(format_duration(r.elapsed)),
         ]);
+        t.add_row(cells);
     }
     println!("{t}");
+}
+
+/// A table with a row for each verifier, and for a composite key a column that names the half.
+pub fn verifier_table(kind: KeyType, columns: &[&str]) -> Table {
+    let first: &[&str] = match kind {
+        KeyType::MlDsa87 => &["verifier"],
+        KeyType::Composite => &["half", "verifier"],
+    };
+    new_table(&[first, columns].concat())
+}
+
+/// The first cells of a row in a [`verifier_table`].
+pub fn verifier_cells(kind: KeyType, half: Half, id: &str) -> Vec<Cell> {
+    match kind {
+        KeyType::MlDsa87 => vec![Cell::new(id)],
+        KeyType::Composite => vec![Cell::new(half), Cell::new(id)],
+    }
 }
 
 pub fn format_duration(d: Duration) -> String {

@@ -1,10 +1,11 @@
-//! Safe Rust over the Swift bridge: Secure Enclave ML-DSA-87 keys, LocalAuthentication
-//! contexts, and CryptoKit's software ML-DSA-87.
+//! Safe Rust over the Swift bridge: ML-DSA-87 and P-384 keys in the Secure Enclave,
+//! LocalAuthentication contexts, and CryptoKit's software ML-DSA-87 and P-384.
 
 pub mod auth;
 pub mod blob;
 pub mod error;
 pub mod ffi;
+pub mod p384;
 pub mod policy;
 
 use std::time::{Duration, Instant};
@@ -151,12 +152,7 @@ impl SeMlDsa87Key {
         blob.truncate(n);
         // A key pqse could not load again is useless: refuse it now, while nothing depends on it.
         if !blob::unchecked() {
-            blob::check(&blob).map_err(|e| {
-                SeError::internal(format!(
-                    "this macOS wrote a key blob in a layout pqse does not know ({e}); \
-                     see \"The key blob\" in the README"
-                ))
-            })?;
+            blob::check(&blob).map_err(SeError::unknown_new_layout)?;
         }
         Ok(SeMlDsa87Key { blob, public_key: pk })
     }
@@ -166,8 +162,7 @@ impl SeMlDsa87Key {
     /// The blob's layout is checked first ([`blob::check`]), unless `PQSE_UNCHECKED_BLOBS=1`.
     pub fn load(blob: Vec<u8>) -> Result<Self, SeError> {
         if !blob::unchecked() {
-            blob::check(&blob)
-                .map_err(|e| SeError::unknown_layout(format!("key blob not in a layout pqse knows: {e}")))?;
+            blob::check(&blob).map_err(SeError::unknown_layout)?;
         }
         refuse_if_switched_off()?;
         let mut pk = Box::new([0u8; PK_LEN]);
@@ -203,7 +198,7 @@ impl SeMlDsa87Key {
     /// With `timeout`, a watchdog invalidates `auth` if the call has not returned in time (an
     /// unanswered dialog). That closes the dialog, and the error is then `Timeout` (measured:
     /// LA -9, "Invalidated by client"; any cancel-like error counts). `auth` can show no new
-    /// dialog.
+    /// dialog, and what fails with it later is a `Timeout` too.
     pub fn sign(
         &self,
         msg: &[u8],
@@ -236,9 +231,9 @@ impl SeMlDsa87Key {
         let st = unsafe {
             ffi::pqse_se_mldsa87_sign(bp, bn, mp, mn, cp, cn, ctx.is_some(), auth.ptr(), sig.as_mut_ptr(), &mut *err)
         };
-        let fired = watchdog.map(Watchdog::disarm).unwrap_or(false);
+        drop(watchdog);
         if st != STATUS_OK {
-            return Err(SeError::from_raw(&err, st, fired));
+            return Err(SeError::from_raw(&err, st, auth.timed_out()));
         }
         Ok(sig)
     }

@@ -6,13 +6,20 @@
 //! - [`mldsa87::SeedSigner`]: derive the key pair from the 32-byte FIPS 204 seed ξ and sign,
 //!   deterministically, with caller-chosen randomness, or hedged.
 //!
+//! [`p384`] has the same for ECDSA on P-384, from two implementations, and [`composite`] joins
+//! both algorithms into the composite keys and signatures of RFC 10073.
+//!
 //! The `pqse` crate adds Apple CryptoKit (and the Secure Enclave as a signer) to the same
-//! interface, so that every signature can be checked by every implementation.
+//! interfaces, so that every signature can be checked by every implementation.
 //!
 //! With the `testkit` feature the crate also carries the shared test material: Wycheproof
-//! vectors, the C2SP accumulated test, the cross-verification matrix and signature mutators.
+//! vectors, the C2SP accumulated test, RFC 10073's vector, the cross-verification matrices and
+//! signature mutators.
 
+pub mod common;
+pub mod composite;
 pub mod mldsa87;
+pub mod p384;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;

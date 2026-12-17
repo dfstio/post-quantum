@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# pqse demo: an ML-DSA-87 key in the Secure Enclave, Touch ID, seven verifiers.
+# pqse demo: an ML-DSA-87 key in the Secure Enclave, Touch ID, seven verifiers, and a composite
+# key of ML-DSA-87 and P-384.
 #
-# Every step is a real pqse (or openssl) command, printed before it runs, with its exit code.
+# Every step is a real command (pqse, openssl or a standard tool), printed before it runs, with its
+# exit code.
 # Run it on a Mac with macOS 26 or later and Touch ID, from a logged-in GUI session (not over
 # SSH). It builds pqse in release mode, uses a throwaway key directory (deleted at the end), and
 # asks for Touch ID a few times.
@@ -85,8 +87,10 @@ if ((touch)); then
 	say "Can a password stand in for Touch ID? Then a real touch"
 	run pqse touchid-check alice --interactive
 	signer=alice
+	auth=touch-id
 else
 	signer=bob
+	auth=none
 fi
 
 say "Sign an order with '$signer' inside the Secure Enclave (context string \"demo\")"
@@ -107,7 +111,36 @@ if [[ -n "$openssl_bin" ]]; then
 	run "$openssl_bin" pkeyutl -verify -pubin -inkey "$signer.pem" -rawin -in order.txt -sigfile order.sig \
 		-pkeyopt "hexcontext-string:$(printf demo | xxd -p)"
 else
-	say "(OpenSSL 3.5 or later not found: skipping the OpenSSL step; brew install openssl@3)"
+	say "(OpenSSL 3.5 or later not found: skipping the two OpenSSL steps; brew install openssl@3)"
+fi
+
+say "A composite key (RFC 10073): ML-DSA-87 and P-384, both inside the Secure Enclave"
+run pqse keygen dave --composite --auth "$auth"
+if ((touch)); then pause "Next: touch the sensor to sign (if a second dialog appears, it says that it is for the P-384 half)."; fi
+run pqse sign dave --in order.txt --context demo --out both.sig
+run pqse verify --key dave --in order.txt --context demo --sig both.sig
+
+say "The same signature without its P-384 half"
+run dd if=both.sig of=half.sig bs=4627 count=1 status=none
+run pqse verify --key dave --in order.txt --context demo --sig half.sig
+
+if [[ -n "$openssl_bin" ]]; then
+	say "OpenSSL does not know composite keys, but it can check the halves one by one"
+	run pqse pubkey dave --format raw --out dave.pk
+	run export openssl="$openssl_bin"
+	run bash -euo pipefail -c '
+label=COMPSIG-MLDSA87-ECDSA-P384-SHA512
+# What both halves signed: a prefix, the label, the context after its length (4), the SHA-512 of the order
+{ printf "CompositeAlgorithmSignatures2025%s\4demo" $label; "$openssl" dgst -sha512 -binary order.txt; } >signed.bin
+# The ML-DSA-87 half: the first 2592 bytes of the key (after a fixed header that names the algorithm)
+# and the first 4627 of the signature
+{ echo 30820a32300b060960864801650304031303820a2100 | xxd -r -p; head -c 2592 dave.pk; } >mldsa.der
+head -c 4627 both.sig >mldsa.sig
+"$openssl" pkeyutl -verify -pubin -inkey mldsa.der -rawin -in signed.bin -sigfile mldsa.sig -pkeyopt context-string:$label
+# The P-384 half: the rest of the key (after its header) and of the signature
+{ echo 3076301006072a8648ce3d020106052b81040022036200 | xxd -r -p; tail -c +2593 dave.pk; } >p384.der
+tail -c +4628 both.sig >p384.sig
+"$openssl" pkeyutl -verify -pubin -inkey p384.der -rawin -in signed.bin -sigfile p384.sig -digest sha384'
 fi
 
 if ((touch)); then

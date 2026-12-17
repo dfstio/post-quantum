@@ -11,7 +11,7 @@ pub struct Fips204;
 static INFO: Info = Info {
     id: "fips204",
     name: "fips204",
-    version: "fips204 0.5.0",
+    version: "fips204 0.5.1",
     language: "Rust",
     lineage: "IntegrityChain fips204",
     assurance: "upstream: no unsafe; constant-time per signing attempt; fuzzed",

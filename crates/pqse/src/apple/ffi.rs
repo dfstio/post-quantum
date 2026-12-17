@@ -2,8 +2,8 @@
 //!
 //! Conventions (see the header of the Swift file):
 //! - every function returns a status (`STATUS_*`) and fills a caller-owned [`RawErr`];
-//! - lengths are `isize` (Swift `Int`); output buffers are owned by Rust and sized exactly
-//!   (`PK_LEN`, `SIG_LEN`) or given with a capacity (the key blob);
+//! - lengths are `isize` (Swift `Int`); output buffers are owned by Rust and sized exactly (public
+//!   keys, ML-DSA-87 signatures) or given with a capacity (key blobs, ECDSA signatures);
 //! - an LAContext is an opaque pointer holding one retain, released with
 //!   [`pqse_lacontext_release`].
 
@@ -16,6 +16,8 @@ pub const STATUS_INVALID_ARGUMENT: i32 = 2;
 pub const STATUS_BUFFER_TOO_SMALL: i32 = 3;
 pub const STATUS_TIMEOUT: i32 = 4;
 pub const STATUS_UNAVAILABLE: i32 = 5;
+/// A key blob gave a key with another public key than stated.
+pub const STATUS_OTHER_KEY: i32 = 6;
 
 pub const ERR_LEVELS: usize = 8;
 pub const ERR_TEXT: usize = 1024;
@@ -92,6 +94,7 @@ unsafe extern "C" {
         reuse_unlock_secs: f64,
     ) -> *mut c_void;
     pub fn pqse_lacontext_set_interaction_not_allowed(h: *mut c_void, value: bool);
+    pub fn pqse_lacontext_set_reason(h: *mut c_void, reason: *const u8, reason_len: isize);
     pub fn pqse_lacontext_invalidate(h: *mut c_void);
     pub fn pqse_lacontext_release(h: *mut c_void);
     pub fn pqse_lacontext_evaluate_ac(
@@ -126,6 +129,31 @@ unsafe extern "C" {
         err: *mut RawErr,
     ) -> i32;
 
+    pub fn pqse_se_p384_generate(
+        flags: u64,
+        protection: i32,
+        blob: *mut u8,
+        blob_cap: isize,
+        blob_len: *mut isize,
+        pk: *mut u8,
+        err: *mut RawErr,
+    ) -> i32;
+    pub fn pqse_se_p384_load(blob: *const u8, blob_len: isize, pk: *const u8, pk_len: isize, err: *mut RawErr) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn pqse_se_p384_sign(
+        blob: *const u8,
+        blob_len: isize,
+        pk: *const u8,
+        pk_len: isize,
+        msg: *const u8,
+        msg_len: isize,
+        la: *mut c_void,
+        sig: *mut u8,
+        sig_cap: isize,
+        sig_len: *mut isize,
+        err: *mut RawErr,
+    ) -> i32;
+
     pub fn pqse_ck_mldsa87_public_key_from_seed(seed: *const u8, seed_len: isize, pk: *mut u8, err: *mut RawErr)
     -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -149,6 +177,30 @@ unsafe extern "C" {
         ctx: *const u8,
         ctx_len: isize,
         use_context_api: bool,
+        sig: *const u8,
+        sig_len: isize,
+        valid: *mut bool,
+        err: *mut RawErr,
+    ) -> i32;
+
+    pub fn pqse_ck_p384_public_key(sk: *const u8, sk_len: isize, pk: *mut u8, err: *mut RawErr) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn pqse_ck_p384_sign(
+        sk: *const u8,
+        sk_len: isize,
+        msg: *const u8,
+        msg_len: isize,
+        sig: *mut u8,
+        sig_cap: isize,
+        sig_len: *mut isize,
+        err: *mut RawErr,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn pqse_ck_p384_verify(
+        pk: *const u8,
+        pk_len: isize,
+        msg: *const u8,
+        msg_len: isize,
         sig: *const u8,
         sig_len: isize,
         valid: *mut bool,

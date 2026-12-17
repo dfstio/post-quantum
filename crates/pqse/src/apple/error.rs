@@ -6,7 +6,11 @@
 
 use std::fmt;
 
-use super::ffi::{RawErr, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_ARGUMENT, STATUS_TIMEOUT, STATUS_UNAVAILABLE};
+use pq_backends::composite::Half;
+
+use super::ffi::{
+    RawErr, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_ARGUMENT, STATUS_OTHER_KEY, STATUS_TIMEOUT, STATUS_UNAVAILABLE,
+};
 
 /// Error domains as numbered by the bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +66,8 @@ pub enum ErrorKind {
     /// far: with the screen locked, a `when-unlocked` key without authentication failed with
     /// OSStatus -25308, which is `InteractionNotAllowed`.
     Locked,
-    /// The key blob is corrupt, belongs to another Mac, or the key was invalidated (for
-    /// example a `touch-id` key after a change to the enrolled fingers).
+    /// The key blob is corrupt, belongs to another Mac or another public key, or the key was
+    /// invalidated (for example a `touch-id` key after a change to the enrolled fingers).
     KeyInvalid,
     /// User interaction was needed, but no dialog was allowed or possible: the key requires
     /// authentication and the context forbids dialogs (measured: LA -1004), the screen is locked
@@ -125,6 +129,8 @@ impl fmt::Display for ErrorKind {
 #[derive(Clone, Debug)]
 pub struct SeError {
     pub kind: ErrorKind,
+    /// The half of a composite key it concerns.
+    pub half: Option<Half>,
     pub status: i32,
     pub decided_by: Option<(Domain, i64)>,
     pub chain: Vec<(Domain, i64)>,
@@ -135,44 +141,50 @@ impl SeError {
     pub(crate) fn from_raw(raw: &RawErr, status: i32, watchdog_fired: bool) -> Self {
         let chain: Vec<(Domain, i64)> = raw.chain().into_iter().map(|(d, c)| (Domain::from_id(d), c)).collect();
         let (kind, decided_by) = classify(status, &chain, watchdog_fired);
-        SeError { kind, status, decided_by, chain, text: raw.text() }
+        SeError { kind, half: None, status, decided_by, chain, text: raw.text() }
     }
 
     pub(crate) fn internal(text: impl Into<String>) -> Self {
-        SeError { kind: ErrorKind::Internal, status: -1, decided_by: None, chain: Vec::new(), text: text.into() }
+        Self::refused_here(ErrorKind::Internal, -1, text)
     }
 
     /// An argument refused on the Rust side.
     pub(crate) fn invalid_argument(text: impl Into<String>) -> Self {
-        SeError {
-            kind: ErrorKind::InvalidArgument,
-            status: STATUS_INVALID_ARGUMENT,
-            decided_by: None,
-            chain: Vec::new(),
-            text: text.into(),
-        }
+        Self::refused_here(ErrorKind::InvalidArgument, STATUS_INVALID_ARGUMENT, text)
     }
 
-    /// A key blob refused by pqse's layout check.
-    pub(crate) fn unknown_layout(text: impl Into<String>) -> Self {
-        SeError {
-            kind: ErrorKind::KeyInvalid,
-            status: STATUS_INVALID_ARGUMENT,
-            decided_by: None,
-            chain: Vec::new(),
-            text: text.into(),
-        }
+    /// A stored key blob refused by pqse's layout check, and why.
+    pub(crate) fn unknown_layout(why: String) -> Self {
+        let text = format!("key blob not in a layout pqse knows: {why}");
+        Self::refused_here(ErrorKind::KeyInvalid, STATUS_INVALID_ARGUMENT, text)
+    }
+
+    /// The same for the blob of a key just made.
+    pub(crate) fn unknown_new_layout(why: String) -> Self {
+        Self::internal(format!(
+            "this macOS wrote a key blob in a layout pqse does not know ({why}); see \"The key blob\" in the README"
+        ))
+    }
+
+    /// A key blob that gives a key with another public key than stated.
+    pub(crate) fn other_key() -> Self {
+        Self::refused_here(ErrorKind::KeyInvalid, STATUS_OTHER_KEY, "the key blob gives another public key")
     }
 
     /// `PQSE_SKIP_SE` is set: the Secure Enclave call is refused.
     pub(crate) fn switched_off() -> Self {
-        SeError {
-            kind: ErrorKind::SwitchedOff,
-            status: STATUS_UNAVAILABLE,
-            decided_by: None,
-            chain: Vec::new(),
-            text: String::new(),
-        }
+        Self::refused_here(ErrorKind::SwitchedOff, STATUS_UNAVAILABLE, "")
+    }
+
+    /// An error found on the Rust side, without a chain.
+    fn refused_here(kind: ErrorKind, status: i32, text: impl Into<String>) -> Self {
+        SeError { kind, half: None, status, decided_by: None, chain: Vec::new(), text: text.into() }
+    }
+
+    /// The same error, naming the half of a composite key it concerns.
+    pub(crate) fn of_half(mut self, half: Half) -> Self {
+        self.half = Some(half);
+        self
     }
 
     /// "LA -1004", the level that decided the kind; "pqse" for errors found on the Rust side.
@@ -186,6 +198,9 @@ impl SeError {
 
 impl fmt::Display for SeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(half) = self.half {
+            write!(f, "{half} half: ")?;
+        }
         write!(f, "{} [{}]", self.kind, self.code())?;
         if !self.text.is_empty() {
             write!(f, ": {}", self.text)?;
@@ -214,6 +229,7 @@ pub(crate) fn classify(
         STATUS_UNAVAILABLE => return (Unavailable, None),
         STATUS_TIMEOUT => return (Timeout, None),
         STATUS_INVALID_ARGUMENT => return (InvalidArgument, None),
+        STATUS_OTHER_KEY => return (KeyInvalid, None),
         _ => {}
     }
     let find = |pred: &dyn Fn(Domain, i64) -> bool| chain.iter().copied().find(|&(d, c)| pred(d, c));
@@ -233,9 +249,10 @@ pub(crate) fn classify(
         (InteractionNotAllowed, &|d, c| la(&[-1004])(d, c) || tk(&[-9])(d, c) || os(&[-25308])(d, c)),
         (PasswordFallbackChosen, &la(&[-3])),
         // The watchdog invalidated the context: LA -9 appCancel (measured for an unanswered
-        // dialog: "Invalidated by client"), -10 invalidContext or any cancel-like code is the
-        // timeout, not a user's cancel.
-        (Timeout, &|d, c| watchdog_fired && (la(&[-2, -4, -9, -10])(d, c) || tk(&[-4])(d, c) || os(&[-128])(d, c))),
+        // dialog: "Invalidated by client"), -10 invalidContext, TK -2 communicationError (measured
+        // for a composite key with an invalidated context) or any cancel-like code is the timeout,
+        // not a user's cancel.
+        (Timeout, &|d, c| watchdog_fired && (la(&[-2, -4, -9, -10])(d, c) || tk(&[-2, -4])(d, c) || os(&[-128])(d, c))),
         (UserCanceled, &|d, c| la(&[-2, -4])(d, c) || tk(&[-4])(d, c) || os(&[-128])(d, c)),
         (AuthFailed, &|d, c| la(&[-1])(d, c) || tk(&[-5])(d, c) || os(&[-25293])(d, c)),
         (BiometryLockout, &la(&[-8])),
@@ -245,8 +262,9 @@ pub(crate) fn classify(
         (BiometryUnavailable, &la(&[-5, -6, -7, -12, -13])),
         (ContextInvalid, &la(&[-9, -10])),
         (Unavailable, &tk(&[-2, -7])),
-        // The bridge's own checks, TK -8 badParameter, errSecParam.
-        (InvalidArgument, &|d, c| d == Bridge || tk(&[-8])(d, c) || os(&[-50])(d, c)),
+        // TK -8 badParameter, errSecParam. (The bridge's own checks have a status of their own. With
+        // status 1 its error means that macOS returned something unexpected: Internal.)
+        (InvalidArgument, &|d, c| tk(&[-8])(d, c) || os(&[-50])(d, c)),
         (Crypto, &|d, _| matches!(d, CryptoKit | CoreCrypto)),
     ];
     for (kind, pred) in rules {
@@ -299,6 +317,7 @@ mod tests {
         assert_eq!(kind(&[(LocalAuthentication, -11)]), Internal); // companionNotAvailable
         assert_eq!(kind(&[(CryptoTokenKit, -7)]), Unavailable); // tokenNotFound
         assert_eq!(kind(&[(OsStatus, -50)]), InvalidArgument); // errSecParam
+        assert_eq!(kind(&[(Bridge, 1)]), Internal); // for example, a new key without a key blob
     }
 
     #[test]
@@ -312,10 +331,22 @@ mod tests {
         assert_eq!(classify(1, &[(CryptoTokenKit, -4), (LocalAuthentication, -9)], true).0, Timeout);
         assert_eq!(classify(1, &[(CryptoTokenKit, -4), (LocalAuthentication, -2)], true).0, Timeout);
         assert_eq!(classify(1, &[(CryptoTokenKit, -4), (LocalAuthentication, -2)], false).0, UserCanceled);
+        // The same for an invalidated context (TK -2, measured with a composite key).
+        assert_eq!(classify(1, &[(CryptoTokenKit, -2)], true).0, Timeout);
+        assert_eq!(classify(1, &[(CryptoTokenKit, -2)], false).0, Unavailable);
         // Rule order: a matching rule wins over the watchdog fallback.
         assert_eq!(classify(1, &[(LocalAuthentication, -1)], true).0, AuthFailed);
         assert_eq!(classify(1, &[(Other(99), 7)], true).0, Timeout);
         assert_eq!(kind(&[(Other(99), 7)]), Internal);
         assert_eq!(classify(STATUS_TIMEOUT, &[(LocalAuthentication, -9)], false).0, Timeout);
+        // The bridge's own status, not its place in the chain, decides.
+        assert_eq!(classify(STATUS_OTHER_KEY, &[(Bridge, 6)], false).0, KeyInvalid);
+    }
+
+    #[test]
+    fn errors_name_the_half_of_a_composite_key() {
+        let e = SeError::invalid_argument("too long");
+        assert_eq!(e.to_string(), "invalid argument [pqse]: too long");
+        assert_eq!(e.of_half(Half::P384).to_string(), "P-384 half: invalid argument [pqse]: too long");
     }
 }

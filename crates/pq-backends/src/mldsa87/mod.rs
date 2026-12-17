@@ -1,7 +1,7 @@
 //! The common interface over ML-DSA-87 implementations, and the five Rust-callable ones.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
+pub use crate::common::{Info, SignError, Verdict};
+use crate::common::{catch_sign, catch_verdict};
 use crate::{CTX_MAX, PK_LEN, SIG_LEN};
 
 mod awslc;
@@ -15,22 +15,6 @@ pub use fips204::Fips204;
 pub use lean::Lean;
 pub use libcrux::Libcrux;
 pub use rustcrypto::RustCrypto;
-
-/// What an implementation is, where it comes from, and what its authors claim for it.
-#[derive(Debug)]
-pub struct Info {
-    /// Short id, used on the command line (`--only`) and in tables.
-    pub id: &'static str,
-    /// Display name.
-    pub name: &'static str,
-    /// Package and exact version in use (pinned with `=` in the workspace manifest).
-    pub version: &'static str,
-    pub language: &'static str,
-    /// Code origin. Two implementations with the same lineage are not independent evidence.
-    pub lineage: &'static str,
-    /// What upstream claims (not verified by this project), one line.
-    pub assurance: &'static str,
-}
 
 /// Which context strings an implementation's API accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,45 +30,6 @@ impl CtxSupport {
         match self {
             CtxSupport::Full => true,
             CtxSupport::EmptyOnly => ctx.is_none_or(<[u8]>::is_empty),
-        }
-    }
-}
-
-/// The outcome of one verification.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Accept,
-    /// Rejected; the reason is the library's own error where it gives one.
-    Reject(String),
-    /// The implementation cannot express this input (for example a non-empty context through
-    /// an API without a context parameter). Neither accept nor reject.
-    Unsupported(String),
-    /// The implementation panicked. Always a failure.
-    Panic(String),
-}
-
-impl Verdict {
-    pub fn is_accept(&self) -> bool {
-        matches!(self, Verdict::Accept)
-    }
-
-    pub fn is_reject(&self) -> bool {
-        matches!(self, Verdict::Reject(_))
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Verdict::Accept => "ACCEPT",
-            Verdict::Reject(_) => "REJECT",
-            Verdict::Unsupported(_) => "UNSUPPORTED",
-            Verdict::Panic(_) => "PANIC",
-        }
-    }
-
-    pub fn reason(&self) -> &str {
-        match self {
-            Verdict::Accept => "",
-            Verdict::Reject(r) | Verdict::Unsupported(r) | Verdict::Panic(r) => r,
         }
     }
 }
@@ -129,27 +74,6 @@ impl SignerCaps {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SignError {
-    /// The signer cannot do this (randomness mode or context not supported).
-    Unsupported(String),
-    /// The signer tried and failed (context too long, library error).
-    Failed(String),
-    Panic(String),
-}
-
-impl std::fmt::Display for SignError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SignError::Unsupported(r) => write!(f, "unsupported: {r}"),
-            SignError::Failed(r) => write!(f, "failed: {r}"),
-            SignError::Panic(r) => write!(f, "panicked: {r}"),
-        }
-    }
-}
-
-impl std::error::Error for SignError {}
-
 /// A signer that derives its key pair from the FIPS 204 seed ξ (ML-DSA.KeyGen_internal), so
 /// that the same seed gives the same key in every implementation.
 pub trait SeedSigner: Send + Sync {
@@ -172,7 +96,7 @@ pub fn seed_signers() -> Vec<Box<dyn SeedSigner>> {
 /// [`Verifier::verify`] with panics turned into [`Verdict::Panic`], so that one misbehaving
 /// implementation cannot take down a whole run.
 pub fn verify_caught(v: &dyn Verifier, pk: &[u8], msg: &[u8], ctx: Option<&[u8]>, sig: &[u8]) -> Verdict {
-    catch_unwind(AssertUnwindSafe(|| v.verify(pk, msg, ctx, sig))).unwrap_or_else(|p| Verdict::Panic(panic_message(&p)))
+    catch_verdict(|| v.verify(pk, msg, ctx, sig))
 }
 
 /// [`SeedSigner::sign`] with panics turned into [`SignError::Panic`].
@@ -183,20 +107,12 @@ pub fn sign_caught(
     ctx: Option<&[u8]>,
     rnd: Rnd,
 ) -> Result<Box<[u8; SIG_LEN]>, SignError> {
-    catch_unwind(AssertUnwindSafe(|| s.sign(seed, msg, ctx, rnd)))
-        .unwrap_or_else(|p| Err(SignError::Panic(panic_message(&p))))
+    catch_sign(|| s.sign(seed, msg, ctx, rnd))
 }
 
 /// [`SeedSigner::public_key`] with panics turned into [`SignError::Panic`].
 pub fn public_key_caught(s: &dyn SeedSigner, seed: &[u8; 32]) -> Result<Box<[u8; PK_LEN]>, SignError> {
-    catch_unwind(AssertUnwindSafe(|| s.public_key(seed))).unwrap_or_else(|p| Err(SignError::Panic(panic_message(&p))))
-}
-
-fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
-    p.downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| p.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic with a non-string payload".to_owned())
+    catch_sign(|| s.public_key(seed))
 }
 
 /// Reason text for a rejection by a library that only says "no": names the first input that

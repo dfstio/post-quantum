@@ -9,8 +9,9 @@
 //! instead.
 //!
 //! Invalidating a context cancels a pending dialog but does not end an authentication already
-//! granted. Measured on macOS 27.2.1: an authenticated context, once invalidated, still signed
-//! within 30 ms and without a dialog. pqse drops each context when its command ends.
+//! granted. Measured on macOS 27.2.1 with an ML-DSA-87 key: an authenticated context, once
+//! invalidated, still signed within 30 ms and without a dialog. pqse drops each context when its
+//! command ends.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -23,7 +24,11 @@ use super::error::SeError;
 use super::ffi::{self, RawErr, STATUS_OK, raw};
 use super::policy::Protection;
 
-struct LaHandle(NonNull<c_void>);
+struct LaHandle {
+    context: NonNull<c_void>,
+    /// A [`Watchdog`] has invalidated the context.
+    timed_out: AtomicBool,
+}
 
 // SAFETY: the handle is an LAContext retained once on its behalf. LAContext may be used from
 // any thread, and `invalidate` is designed to be called while another thread waits on an
@@ -34,7 +39,7 @@ unsafe impl Sync for LaHandle {}
 impl Drop for LaHandle {
     fn drop(&mut self) {
         // SAFETY: we own exactly one retain, taken by pqse_lacontext_new.
-        unsafe { ffi::pqse_lacontext_release(self.0.as_ptr()) }
+        unsafe { ffi::pqse_lacontext_release(self.context.as_ptr()) }
     }
 }
 
@@ -70,8 +75,8 @@ impl AuthContext {
         let h = unsafe {
             ffi::pqse_lacontext_new(!opts.interactive, p, n, opts.password_button, opts.reuse_unlock.as_secs_f64())
         };
-        let h = NonNull::new(h).expect("pqse_lacontext_new returned null");
-        AuthContext { inner: Arc::new(LaHandle(h)) }
+        let context = NonNull::new(h).expect("pqse_lacontext_new returned null");
+        AuthContext { inner: Arc::new(LaHandle { context, timed_out: AtomicBool::new(false) }) }
     }
 
     /// A context that never shows a dialog: gated keys fail with `InteractionNotAllowed`.
@@ -88,6 +93,13 @@ impl AuthContext {
     pub fn set_non_interactive(&self, value: bool) {
         // SAFETY: live handle.
         unsafe { ffi::pqse_lacontext_set_interaction_not_allowed(self.ptr(), value) }
+    }
+
+    /// Replaces the text of this context's next dialog ([`AuthOptions::reason`]).
+    pub fn set_reason(&self, reason: &str) {
+        let (p, n) = raw(reason.as_bytes());
+        // SAFETY: live handle; valid pointer/length for the reason, which the bridge copies.
+        unsafe { ffi::pqse_lacontext_set_reason(self.ptr(), p, n) }
     }
 
     /// Authenticate now for "sign with a key whose access control is (flags, protection)",
@@ -119,8 +131,14 @@ impl AuthContext {
         self.canceller().cancel();
     }
 
+    /// Whether a [`Watchdog`] has invalidated this context. What fails with it from then on fails
+    /// because the time was up.
+    pub(crate) fn timed_out(&self) -> bool {
+        self.inner.timed_out.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn ptr(&self) -> *mut c_void {
-        self.inner.0.as_ptr()
+        self.inner.context.as_ptr()
     }
 }
 
@@ -133,23 +151,22 @@ pub struct Canceller {
 impl Canceller {
     pub fn cancel(&self) {
         // SAFETY: live handle; invalidate is thread-safe.
-        unsafe { ffi::pqse_lacontext_invalidate(self.inner.0.as_ptr()) }
+        unsafe { ffi::pqse_lacontext_invalidate(self.inner.context.as_ptr()) }
     }
 }
 
-/// Invalidates a context if not disarmed within the timeout, so that an unanswered (or
-/// unexpected) dialog cannot block forever.
+/// Invalidates a context if not dropped within the timeout, so that an unanswered (or unexpected)
+/// dialog cannot block forever. The context remembers it (`AuthContext::timed_out`).
 pub struct Watchdog {
+    /// Whether it is disarmed.
     state: Arc<(Mutex<bool>, Condvar)>,
-    fired: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Watchdog {
     pub fn arm(canceller: Canceller, timeout: Duration) -> Self {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let fired = Arc::new(AtomicBool::new(false));
-        let (s, f) = (state.clone(), fired.clone());
+        let s = state.clone();
         let thread = std::thread::Builder::new()
             .name("pqse-watchdog".into())
             .spawn(move || {
@@ -158,20 +175,18 @@ impl Watchdog {
                 let (disarmed, _) =
                     cv.wait_timeout_while(guard, timeout, |disarmed| !*disarmed).unwrap_or_else(|e| e.into_inner());
                 if !*disarmed {
-                    f.store(true, Ordering::SeqCst);
+                    canceller.inner.timed_out.store(true, Ordering::SeqCst);
                     canceller.cancel();
                 }
             })
             .expect("spawn watchdog thread");
-        Watchdog { state, fired, thread: Some(thread) }
+        Watchdog { state, thread: Some(thread) }
     }
+}
 
-    /// Stops the watchdog; returns whether it had already fired.
-    pub fn disarm(mut self) -> bool {
-        self.stop()
-    }
-
-    fn stop(&mut self) -> bool {
+impl Drop for Watchdog {
+    /// Disarms it. If it had fired, it has finished invalidating the context when this returns.
+    fn drop(&mut self) {
         {
             let (lock, cv) = &*self.state;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -180,12 +195,29 @@ impl Watchdog {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.fired.load(Ordering::SeqCst)
     }
 }
 
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.stop();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uses a context only: no key and no dialog.
+    #[test]
+    fn a_context_remembers_that_its_time_was_up() {
+        let auth = AuthContext::non_interactive();
+        drop(Watchdog::arm(auth.canceller(), Duration::from_secs(60)));
+        assert!(!auth.timed_out(), "the watchdog was dropped in time");
+        auth.invalidate();
+        assert!(!auth.timed_out(), "not invalidated by a watchdog");
+        let watchdog = Watchdog::arm(auth.canceller(), Duration::from_millis(1));
+        for _ in 0..5000 {
+            if auth.timed_out() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(watchdog);
+        assert!(auth.timed_out());
     }
 }

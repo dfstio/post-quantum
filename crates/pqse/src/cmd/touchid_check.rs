@@ -4,6 +4,12 @@
 //! and report what the Secure Enclave did. Step 1 (a throwaway key) and step 4 (a real touch) are
 //! the controls. Every signature a step gets is checked by every implementation.
 //!
+//! The two halves of a composite key are two keys to the Secure Enclave. Steps 2 and 3 ask each of
+//! them on its own. If only one signs without the authentication its ACL asks for, it lacks the
+//! protection the key claims: FAIL. In step 3 both are asked with one authentication. If the ACL
+//! takes the password and only one half signs, the other one may want an authentication of its
+//! own: INCONCLUSIVE.
+//!
 //! 1. Control: a throwaway key without authentication, same protection class, must sign
 //!    silently. If it cannot (locked screen, SSH, sandbox), a refusal in step 2 would prove
 //!    nothing, so the check stops: INCONCLUSIVE.
@@ -21,10 +27,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use pq_backends::SIG_LEN;
-use pqse::adapters::all_verifiers;
+use pq_backends::composite::Half;
+use pqse::adapters::Verifiers;
 use pqse::apple::policy::FLAG_DEVICE_PASSCODE;
-use pqse::apple::{self, AccessPolicy, AuthContext, AuthOptions, ErrorKind, SeError, SeMlDsa87Key};
+use pqse::apple::{self, AccessPolicy, AuthContext, AuthOptions, ErrorKind, SeError, SignConstraint};
+use pqse::key::{KeyType, SeKey};
 
 use super::sign::SILENT_TIMEOUT;
 use super::{EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, Global, hint};
@@ -61,9 +68,11 @@ const SLOW_SILENT: Duration = Duration::from_secs(1);
 /// What one step gave.
 enum Outcome {
     /// The Secure Enclave signed, in this time.
-    Signed(Duration, Box<[u8; SIG_LEN]>),
-    /// The Secure Enclave refused to sign.
-    Refused(SeError),
+    Signed(Duration, Vec<u8>),
+    /// The Secure Enclave refused to sign: one error, or one for each half of a composite key.
+    Refused(Vec<SeError>),
+    /// Only this half of a composite key signed, in this time. The error is the other half's.
+    OnlyHalf(Half, Duration, SeError),
     /// The step did not get as far as asking the Secure Enclave (the password dialog was
     /// canceled, timed out or could not be shown).
     Incomplete(String),
@@ -84,8 +93,18 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
     let ks = g.keystore()?;
     let rec = ks.load(&a.label)?;
     let key = rec.open()?;
+    let kind = key.key_type();
     let layout = key.layout();
-    println!("Key '{}': declared policy {}, protection {}", a.label, rec.policy_declared, rec.protection);
+    println!(
+        "Key '{}'{}: declared policy {}, protection {}",
+        a.label,
+        match kind {
+            KeyType::MlDsa87 => "",
+            KeyType::Composite => " (composite: ML-DSA-87 and P-384)",
+        },
+        rec.policy_declared,
+        rec.protection
+    );
     // The control uses the blob's protection class; the declared one only if the blob's layout
     // is unknown (possible with PQSE_UNCHECKED_BLOBS=1 only).
     let protection = match &layout {
@@ -98,7 +117,8 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
             rec.protection
         }
     };
-    let acl_policy = layout.as_ref().ok().map(|l| l.sign.policy());
+    let acl = layout.as_ref().ok().map(|l| l.sign);
+    let acl_policy = acl.map(SignConstraint::policy);
     let acl_none = matches!(acl_policy, Some(AccessPolicy::None));
     println!("{}", apple::biometry().describe());
     let steps = if a.interactive { 4 } else { 2 };
@@ -106,12 +126,12 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
     // 1. Control.
     print!("\n[1/{steps}] Control: a throwaway key without authentication ({protection}) signs silently … ");
     flush();
-    match control(protection) {
-        Ok((d, ctl, sig)) => match verify_all(ctl.public_key(), sig.as_slice()) {
+    match control(kind, protection) {
+        Ok((d, ctl, sig)) => match verify_all(&ctl, &sig) {
             Ok(_) => println!("OK ({})", format_duration(d)),
             Err(rows) => {
                 println!("SIGNED, but the signature does not verify");
-                return Ok(not_verified(&rows));
+                return Ok(not_verified(kind, &rows));
             }
         },
         Err(e) => {
@@ -129,11 +149,11 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
     // 2. Silent: first without the reuse of an unlock, then (if refused) with it.
     print!("[2/{steps}] Silent: sign with '{}', no dialog allowed … ", a.label);
     flush();
-    let first = attempt(&key, &AuthContext::non_interactive(), SILENT_TIMEOUT);
+    let first = attempt(&key, &AuthContext::non_interactive);
     show(&first);
     let silent = match first {
         Outcome::Signed(d, sig) => {
-            if !verified_everywhere(&key, sig.as_slice()) {
+            if !verified_everywhere(&key, &sig) {
                 return Ok(EXIT_ERROR);
             }
             // A key without authentication cannot have waited for a dialog: slow is only slow.
@@ -145,11 +165,15 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
             }
             Silent::Signed
         }
-        Outcome::Refused(e) => {
+        Outcome::OnlyHalf(_, _, e) if acl_none => return Ok(none_key_not_signed(&e)),
+        Outcome::OnlyHalf(half, d, _) => {
+            return Ok(only_one_half(half, d, "without any authentication", acl, TOUCH_NOTHING));
+        }
+        Outcome::Refused(errors) => {
             if acl_none {
-                return Ok(none_key_not_signed(&e));
+                return Ok(none_key_not_signed(&errors[0]));
             }
-            if let Some(code) = stops_the_check(&e) {
+            if let Some(code) = stops_the_check(&errors) {
                 return Ok(code);
             }
             match a.reuse_unlock {
@@ -157,16 +181,18 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
                 s => {
                     print!("      again, now also accepting a Touch ID screen unlock within the last {s} s … ");
                     flush();
-                    let reuse = AuthContext::new(&AuthOptions {
-                        interactive: false,
-                        reuse_unlock: Duration::from_secs(s),
-                        ..AuthOptions::default()
-                    });
-                    let second = attempt(&key, &reuse, SILENT_TIMEOUT);
+                    let reuse = || {
+                        AuthContext::new(&AuthOptions {
+                            interactive: false,
+                            reuse_unlock: Duration::from_secs(s),
+                            ..AuthOptions::default()
+                        })
+                    };
+                    let second = attempt(&key, &reuse);
                     show(&second);
                     match second {
                         Outcome::Signed(d, sig) => {
-                            if !verified_everywhere(&key, sig.as_slice()) {
+                            if !verified_everywhere(&key, &sig) {
                                 return Ok(EXIT_ERROR);
                             }
                             if d > SLOW_SILENT {
@@ -174,8 +200,14 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
                             }
                             Silent::Reused
                         }
-                        Outcome::Refused(e) => {
-                            if let Some(code) = stops_the_check(&e) {
+                        Outcome::OnlyHalf(half, d, e) => {
+                            if let Some(code) = stops_the_check(&[e]) {
+                                return Ok(code);
+                            }
+                            return Ok(only_one_half(half, d, "with the screen unlock", acl, TOUCH_NOTHING));
+                        }
+                        Outcome::Refused(errors) => {
+                            if let Some(code) = stops_the_check(&errors) {
                                 return Ok(code);
                             }
                             Silent::Refused
@@ -201,15 +233,36 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
             // The signature after the password allows no dialog: judged like step 2's.
             match &password {
                 Outcome::Signed(d, sig) => {
-                    if !verified_everywhere(&key, sig.as_slice()) {
+                    if !verified_everywhere(&key, sig) {
                         return Ok(EXIT_ERROR);
                     }
                     if *d > SLOW_SILENT {
-                        return Ok(too_slow(*d, "Run the check again, and answer only the password dialog."));
+                        return Ok(too_slow(*d, ONLY_THE_PASSWORD));
                     }
                 }
-                Outcome::Refused(e) => {
-                    if let Some(code) = stops_the_check(e) {
+                // Where the ACL takes the password, the half that signed did what it should, and the other
+                // one's error decides. Unlike in step 2, both were asked with one authentication: a
+                // refusal can mean that the other half wants an authentication of its own.
+                Outcome::OnlyHalf(half, d, e)
+                    if !matches!(acl_policy, Some(AccessPolicy::TouchId | AccessPolicy::TouchIdAny)) =>
+                {
+                    if *d > SLOW_SILENT {
+                        return Ok(too_slow(*d, ONLY_THE_PASSWORD));
+                    }
+                    if let Some(code) = stops_the_check(std::slice::from_ref(e)) {
+                        return Ok(code);
+                    }
+                    println!(
+                        "\nINCONCLUSIVE: the password dialog let only the {half} half sign: the other half wants an \
+                         authentication of its own, and this check does not ask for one."
+                    );
+                    return Ok(EXIT_ERROR);
+                }
+                Outcome::OnlyHalf(half, d, _) => {
+                    return Ok(only_one_half(*half, *d, "with the login password", acl, ONLY_THE_PASSWORD));
+                }
+                Outcome::Refused(errors) => {
+                    if let Some(code) = stops_the_check(errors) {
                         return Ok(code);
                     }
                 }
@@ -217,7 +270,7 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
             }
             let touch = touch_probe(&key, &a, steps);
             if let Outcome::Signed(_, sig) = &touch
-                && !verified_everywhere(&key, sig.as_slice())
+                && !verified_everywhere(&key, sig)
             {
                 return Ok(EXIT_ERROR);
             }
@@ -267,8 +320,8 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
                     println!("{question} YES — the login password alone unlocked signing ({watch}).{reuse_note}");
                     return Ok(EXIT_OK);
                 }
-                Outcome::Refused(e)
-                    if e.kind == ErrorKind::InteractionNotAllowed
+                Outcome::Refused(errors)
+                    if errors.iter().all(|e| e.kind == ErrorKind::InteractionNotAllowed)
                         && !matches!(acl_policy, Some(AccessPolicy::UserPresence)) =>
                 {
                     println!(
@@ -280,8 +333,8 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
                     let tested = match &password {
                         Outcome::Skipped(why) => format!("password not tested: {why}"),
                         Outcome::Incomplete(why) => format!("password step not completed: {why}"),
-                        Outcome::Refused(e) => format!("password test: {}", e.kind),
-                        Outcome::Signed(..) => unreachable!("handled above"),
+                        Outcome::Refused(errors) => format!("password test: {}", errors[0].kind),
+                        Outcome::Signed(..) | Outcome::OnlyHalf(..) => unreachable!("handled above"),
                     };
                     match acl_policy {
                         Some(AccessPolicy::TouchId | AccessPolicy::TouchIdAny) => println!(
@@ -293,7 +346,7 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
                         ),
                         _ => println!(
                             "{question} NOT SILENTLY — it needs user authentication; its ACL: {} ({tested}).{reuse_note}",
-                            layout.as_ref().map(|l| l.sign.describe()).unwrap_or_else(|e| e.clone())
+                            layout.as_ref().map(|l| l.sign.describe()).unwrap_or_else(|e| e.to_string())
                         ),
                     }
                 }
@@ -302,11 +355,12 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
             // sign at all.
             match &touch {
                 Outcome::Signed(d, _) => println!("Positive control: a touch signed ({}).", format_duration(*d)),
-                Outcome::Refused(e) => println!(
+                Outcome::Refused(errors) => println!(
                     "Positive control not completed ({}): the refusals above could also mean the key cannot sign at \
                      all.",
-                    e.kind
+                    errors[0].kind
                 ),
+                Outcome::OnlyHalf(..) => unreachable!("sign_prompting() signs with both halves or not at all"),
                 Outcome::Incomplete(why) => println!(
                     "Positive control not completed ({why}): the refusals above could also mean the key cannot sign \
                      at all."
@@ -319,20 +373,35 @@ pub fn run(g: &Global, a: Args) -> Result<u8> {
     Ok(code)
 }
 
-/// Step 1: a throwaway `none` key with the same protection signs without a dialog. Returns the
-/// time that took, and the key and its signature for the verifiers.
-fn control(protection: apple::Protection) -> Result<(Duration, SeMlDsa87Key, Box<[u8; SIG_LEN]>), SeError> {
+/// Step 1: a throwaway `none` key of the same type and protection signs without a dialog. Returns
+/// the time that took, and the key and its signature for the verifiers.
+fn control(kind: KeyType, protection: apple::Protection) -> Result<(Duration, SeKey, Vec<u8>), SeError> {
     let start = Instant::now();
-    let key = SeMlDsa87Key::generate(AccessPolicy::None, protection)?;
+    let key = SeKey::generate(kind, AccessPolicy::None, protection)?;
     let sig = key.sign(PROBE_MESSAGE, None, &AuthContext::non_interactive(), Some(SILENT_TIMEOUT))?;
     Ok((start.elapsed(), key, sig))
 }
 
-fn attempt(key: &SeMlDsa87Key, auth: &AuthContext, timeout: Duration) -> Outcome {
-    let start = Instant::now();
-    match key.sign(PROBE_MESSAGE, None, auth, Some(timeout)) {
-        Ok(sig) => Outcome::Signed(start.elapsed(), sig),
-        Err(e) => Outcome::Refused(e),
+/// Asks for a signature that needs no dialog. Both halves of a composite key are asked, whatever
+/// the first one answers, each with what `auth` returns for it.
+fn attempt(key: &SeKey, auth: &dyn Fn() -> AuthContext) -> Outcome {
+    let (mut sig, mut took) = (Vec::new(), Duration::ZERO);
+    let (mut signed, mut refused) = (None, Vec::new());
+    for &half in key.key_type().halves() {
+        let start = Instant::now();
+        match key.sign_half(half, PROBE_MESSAGE, None, &auth(), Some(SILENT_TIMEOUT)) {
+            Ok(s) => {
+                took += start.elapsed();
+                sig.extend(s);
+                signed = Some(half);
+            }
+            Err(e) => refused.push(e),
+        }
+    }
+    match signed {
+        Some(_) if refused.is_empty() => Outcome::Signed(took, sig),
+        Some(half) => Outcome::OnlyHalf(half, took, refused.remove(0)),
+        None => Outcome::Refused(refused),
     }
 }
 
@@ -340,8 +409,15 @@ fn attempt(key: &SeMlDsa87Key, auth: &AuthContext, timeout: Duration) -> Outcome
 fn show(o: &Outcome) {
     match o {
         Outcome::Signed(d, _) => println!("SIGNED in {}", format_duration(*d)),
-        Outcome::Refused(e) => {
+        Outcome::Refused(errors) => {
             println!("REFUSED");
+            for e in errors {
+                println!("      {e}");
+                print_chain(e);
+            }
+        }
+        Outcome::OnlyHalf(half, _, e) => {
+            println!("SIGNED by the {half} half only");
             println!("      {e}");
             print_chain(e);
         }
@@ -349,10 +425,22 @@ fn show(o: &Outcome) {
     }
 }
 
+/// The verdict when one half of a composite key signed (`how`) and the other did not. `acl` is what
+/// both halves ask for, if their ACLs could be read. `advice` is for a signature that came too late
+/// to be silent.
+fn only_one_half(signed: Half, took: Duration, how: &str, acl: Option<SignConstraint>, advice: &str) -> u8 {
+    if took > SLOW_SILENT {
+        return too_slow(took, advice);
+    }
+    let although = acl.map(|acl| format!(", although both ACLs ask for: {}", acl.describe())).unwrap_or_default();
+    println!("\nFAIL: the {signed} half of the key signed {how}, the other half did not{although}.");
+    EXIT_ERROR
+}
+
 /// Step 2's errors that end the check: everything but a refusal (no dialog allowed, Touch ID
 /// unavailable or locked out). Prints the verdict and returns the exit code.
-fn stops_the_check(e: &SeError) -> Option<u8> {
-    match e.kind {
+fn stops_the_check(errors: &[SeError]) -> Option<u8> {
+    errors.iter().find_map(|e| match e.kind {
         ErrorKind::InteractionNotAllowed | ErrorKind::BiometryUnavailable | ErrorKind::BiometryLockout => None,
         ErrorKind::Timeout => {
             println!(
@@ -369,7 +457,7 @@ fn stops_the_check(e: &SeError) -> Option<u8> {
             }
             Some(EXIT_ERROR)
         }
-    }
+    })
 }
 
 /// Step 2's verdict when a key whose ACL asks for no authentication does not sign: whatever the
@@ -396,6 +484,7 @@ fn none_key_not_signed(e: &SeError) -> u8 {
 }
 
 const TOUCH_NOTHING: &str = "Run the check again and touch nothing.";
+const ONLY_THE_PASSWORD: &str = "Run the check again, and answer only the password dialog.";
 
 /// The verdict for a signature that took too long to have been made without a dialog.
 fn too_slow(d: Duration, advice: &str) -> u8 {
@@ -407,38 +496,48 @@ fn too_slow(d: Duration, advice: &str) -> u8 {
     EXIT_ERROR
 }
 
-/// Checks a signature of the probe message with every implementation: how many accepted, or
-/// every implementation's verdict if one did not.
-fn verify_all(public_key: &[u8], sig: &[u8]) -> Result<usize, Vec<VerifyRow>> {
-    let rows = run_verifiers(&all_verifiers(true), public_key, PROBE_MESSAGE, None, sig);
-    let t = Tally::of(&rows);
-    if t.all_accept() { Ok(t.accepted) } else { Err(rows) }
+/// Checks a signature of the probe message with every implementation: how many accepted (of a
+/// composite signature: each half), or every implementation's verdict if one did not.
+fn verify_all(key: &SeKey, sig: &[u8]) -> Result<String, Vec<VerifyRow>> {
+    let kind = key.key_type();
+    let rows = run_verifiers(kind, &Verifiers::all(true), key.public_key(), PROBE_MESSAGE, None, sig);
+    let halves = Tally::by_half(kind, &rows);
+    if !halves.iter().all(|(_, t)| t.all_accept()) {
+        return Err(rows);
+    }
+    Ok(match &halves[..] {
+        [(_, t)] => format!("{} implementations", t.accepted),
+        _ => {
+            let counts: Vec<String> = halves.iter().map(|(half, t)| format!("{half} half: {}", t.accepted)).collect();
+            format!("implementations ({})", counts.join(", "))
+        }
+    })
 }
 
 /// The verdict for a Secure Enclave signature that an implementation did not accept.
-fn not_verified(rows: &[VerifyRow]) -> u8 {
-    print_verify_table(rows);
+fn not_verified(kind: KeyType, rows: &[VerifyRow]) -> u8 {
+    print_verify_table(kind, rows);
     println!("FAIL: the Secure Enclave's signature did not verify everywhere.");
     EXIT_ERROR
 }
 
 /// Steps 2 to 4: checks the key's signature with every implementation and says so; false after
 /// printing the FAIL.
-fn verified_everywhere(key: &SeMlDsa87Key, sig: &[u8]) -> bool {
-    match verify_all(key.public_key(), sig) {
-        Ok(n) => {
-            println!("      the signature verifies with all {n} implementations");
+fn verified_everywhere(key: &SeKey, sig: &[u8]) -> bool {
+    match verify_all(key, sig) {
+        Ok(all) => {
+            println!("      the signature verifies with all {all}");
             true
         }
         Err(rows) => {
-            not_verified(&rows);
+            not_verified(key.key_type(), &rows);
             false
         }
     }
 }
 
 /// Step 3: the login password only, then a silent signature with that authentication.
-fn password_probe(key: &SeMlDsa87Key, a: &Args, protection: apple::Protection, steps: u32) -> Outcome {
+fn password_probe(key: &SeKey, a: &Args, protection: apple::Protection, steps: u32) -> Outcome {
     println!("[3/{steps}] Password instead of Touch ID.");
     println!("      A dialog asks for your login password. Type it. Do NOT touch the sensor.");
     let auth = AuthContext::new(&AuthOptions {
@@ -457,11 +556,18 @@ fn password_probe(key: &SeMlDsa87Key, a: &Args, protection: apple::Protection, s
         format_duration(start.elapsed())
     );
     auth.set_non_interactive(true);
-    let outcome = attempt(key, &auth, SILENT_TIMEOUT);
+    // Both halves of a composite key get the same context: it carries the authentication.
+    let outcome = attempt(key, &|| auth.clone());
     match &outcome {
         Outcome::Signed(d, _) => println!("      SIGNED in {}", format_duration(*d)),
-        Outcome::Refused(e) => {
-            println!("      REFUSED: {e}");
+        Outcome::Refused(errors) => {
+            for e in errors {
+                println!("      REFUSED: {e}");
+                print_chain(e);
+            }
+        }
+        Outcome::OnlyHalf(half, _, e) => {
+            println!("      SIGNED by the {half} half only: {e}");
             print_chain(e);
         }
         Outcome::Incomplete(_) | Outcome::Skipped(_) => {}
@@ -471,29 +577,33 @@ fn password_probe(key: &SeMlDsa87Key, a: &Args, protection: apple::Protection, s
 }
 
 /// Step 4: a real touch must sign (or Cancel, to see the refusal).
-fn touch_probe(key: &SeMlDsa87Key, a: &Args, steps: u32) -> Outcome {
+fn touch_probe(key: &SeKey, a: &Args, steps: u32) -> Outcome {
     println!("[4/{steps}] Touch ID: touch the sensor when the dialog appears (Cancel shows a refusal).");
-    let auth = AuthContext::new(&AuthOptions {
-        interactive: true,
-        reason: format!("sign a test message with ML-DSA-87 key '{}' (touch-id check)", a.label),
-        ..AuthOptions::default()
-    });
-    let outcome = attempt(key, &auth, Duration::from_secs(a.timeout));
-    match &outcome {
-        Outcome::Signed(d, _) => println!("      SIGNED in {}", format_duration(*d)),
-        Outcome::Refused(e) => {
+    let reason = format!("sign a test message with {} key '{}' (touch-id check)", key.key_type().name(), a.label);
+    let auth = AuthContext::prompting(&reason);
+    let start = Instant::now();
+    let signed = key.sign_prompting(PROBE_MESSAGE, None, &auth, &reason, Duration::from_secs(a.timeout));
+    let took = start.elapsed();
+    auth.invalidate();
+    match signed {
+        Ok((sig, dialogs)) => {
+            println!("      SIGNED in {}", format_duration(took));
+            if dialogs > 1 {
+                println!("      the P-384 half needed a dialog of its own");
+            }
+            Outcome::Signed(took, sig)
+        }
+        Err(e) => {
             let what = match e.kind {
                 ErrorKind::UserCanceled => "canceled: no signature",
                 ErrorKind::PasswordFallbackChosen => "password chosen: this key accepts only biometry, no signature",
                 _ => "not signed",
             };
             println!("      {what}: {e}");
-            print_chain(e);
+            print_chain(&e);
+            Outcome::Refused(vec![e])
         }
-        Outcome::Incomplete(_) | Outcome::Skipped(_) => {}
     }
-    auth.invalidate();
-    outcome
 }
 
 fn flush() {
